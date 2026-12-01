@@ -125,7 +125,7 @@ fn fixture(folder: &Path) {
     for flag in [
         "--restricted",
         "--strict-mcp-config",
-        "--tools=Read,Grep,Glob,mcp__tervy_local__list_skills,mcp__tervy_local__read_skill,mcp__tervy_local__read_skill_file,mcp__tervy_local__list_notes,mcp__tervy_local__read_note",
+        "--tools=Read,Grep,Glob,mcp__tervy_local__list_skills,mcp__tervy_local__read_skill,mcp__tervy_local__read_skill_file,mcp__tervy_local__list_notes,mcp__tervy_local__read_note,mcp__tervy_local__list_processes,mcp__tervy_local__read_process_output",
         "--permission-mode=dontAsk",
     ] {
         assert!(argv.iter().any(|arg| arg == flag));

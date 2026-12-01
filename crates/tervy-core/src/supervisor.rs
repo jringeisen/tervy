@@ -33,6 +33,9 @@ pub enum SessionStatus {
     Exited { code: Option<i32> },
     Failed(String),
 }
+/// MCP start/restart/stop calls allowed per agent per minute.
+const PROCESS_ACTIONS_PER_MINUTE: usize = 20;
+
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub agent: Option<agent::Info>,
@@ -248,6 +251,13 @@ pub enum CoreEvent {
         request_id: u64,
         title: String,
         agent: String,
+    },
+    /// An agent started, restarted or stopped a process through MCP. The
+    /// app shows a notice; no confirmation is asked (user decision).
+    AgentProcessAction {
+        agent: String,
+        process: String,
+        action: &'static str,
     },
     NoteError(String),
     /// Approximate physical footprint of the session process tree, in bytes.
@@ -480,6 +490,8 @@ struct Entry {
     exited: bool,
 }
 struct Actor {
+    /// Recent MCP process-control actions per agent ID, for rate limiting.
+    process_actions: BTreeMap<String, std::collections::VecDeque<Duration>>,
     /// `changed` takes `&self`; notification state is its only mutation.
     notifier: std::cell::RefCell<crate::notify::Notifier>,
     meeting_stop: Option<(String, mpsc::Sender<()>)>,
@@ -561,6 +573,7 @@ impl Actor {
             skill_watcher: None,
             skills_due: None,
             notifier: Default::default(),
+            process_actions: BTreeMap::new(),
         }
     }
     fn emit(&self, event: CoreEvent) {
@@ -1868,6 +1881,215 @@ impl Actor {
         }
     }
 
+    /// Resolve a process by config id or (case-insensitive) name, only within
+    /// the caller's project and never the caller's own session.
+    fn project_process(
+        &self,
+        project: &str,
+        caller: SessionId,
+        key: &str,
+    ) -> Result<SessionId, String> {
+        let candidates = || {
+            self.entries.iter().filter(|(id, entry)| {
+                **id != caller
+                    && entry.process.is_some()
+                    && entry.info.project == project
+                    && !self.removing.contains(id)
+            })
+        };
+        candidates()
+            .find(|(_, entry)| entry.info.process.as_deref() == Some(key))
+            .or_else(|| candidates().find(|(_, entry)| entry.info.name.eq_ignore_ascii_case(key)))
+            .map(|(id, _)| *id)
+            .ok_or_else(|| format!("No process '{key}' in this project; call list_processes"))
+    }
+
+    fn process_json(&self, id: SessionId) -> serde_json::Value {
+        let entry = &self.entries[&id];
+        let process = entry.process.as_ref().expect("process entry");
+        let (status, detail) = match &process.state {
+            SessionStatus::Stopped => ("stopped", None),
+            SessionStatus::Starting => ("starting", None),
+            SessionStatus::Running => ("running", None),
+            SessionStatus::Stopping => ("stopping", None),
+            SessionStatus::Exited { .. } => ("exited", None),
+            SessionStatus::Failed(reason) => ("failed", Some(reason.clone())),
+        };
+        serde_json::json!({
+            "id": entry.info.process,
+            "name": entry.info.name,
+            "command": process.spec.command,
+            "status": status,
+            "detail": detail,
+            "last_exit_code": process.last_exit,
+            "restart_scheduled": process.retry_at.is_some(),
+            "pid": entry.info.pid,
+            "config_changed_since_start": entry.info.config_changed,
+        })
+    }
+
+    fn mcp_process(
+        &mut self,
+        operation: &mcp::Operation,
+        agent_id: &str,
+        agent_name: &str,
+        primary: bool,
+        caller: SessionId,
+        project: &str,
+    ) -> Result<serde_json::Value, String> {
+        let (key, action) = match operation {
+            mcp::Operation::ListProcesses => {
+                let mut ids: Vec<_> = self
+                    .entries
+                    .iter()
+                    .filter(|(id, entry)| {
+                        entry.process.is_some()
+                            && entry.info.project == project
+                            && !self.removing.contains(id)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                ids.sort_by_key(|id| self.entries[id].info.name.to_lowercase());
+                let project_name = self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project)
+                    .map_or(project, |p| p.name.as_str());
+                return Ok(serde_json::json!({
+                    "project": project_name,
+                    "processes": ids.into_iter().map(|id| self.process_json(id)).collect::<Vec<_>>(),
+                }));
+            }
+            mcp::Operation::ReadProcessOutput {
+                process,
+                lines,
+                filter,
+            } => {
+                let id = self.project_process(project, caller, process)?;
+                let entry = &self.entries[&id];
+                let handle = entry
+                    .session
+                    .as_ref()
+                    .map(|session| session.handle.clone())
+                    .or_else(|| entry.history.clone());
+                let tail = handle.map_or_else(Default::default, |handle| {
+                    let term = handle.term.lock();
+                    tervy_term::text::tail(
+                        &term,
+                        (*lines).min(mcp::MAX_OUTPUT_LINES),
+                        mcp::MAX_OUTPUT_BYTES,
+                        filter.as_deref(),
+                    )
+                });
+                let mut result = self.process_json(id);
+                result["lines"] = serde_json::json!(tail.lines);
+                result["truncated"] = serde_json::json!(tail.truncated);
+                if tail.scan_limited {
+                    result["note"] = serde_json::json!(format!(
+                        "Filter searched only the newest {} lines",
+                        tervy_term::text::FILTER_SCAN_LINES
+                    ));
+                }
+                result["filter"] = serde_json::json!(filter);
+                return Ok(result);
+            }
+            mcp::Operation::StartProcess { process } => (process, "started"),
+            mcp::Operation::RestartProcess { process } => (process, "restarted"),
+            mcp::Operation::StopProcess { process } => (process, "stopped"),
+            _ => return Err("Not a process operation".into()),
+        };
+        if !primary {
+            return Err("Read-only agents cannot control processes".into());
+        }
+        let id = self.project_process(project, caller, key)?;
+        if self.recovery_pending
+            || self.orphan_check_at.is_some()
+            || self.shutdown_deadline.is_some()
+        {
+            return Err(
+                "Tervy is resolving previous sessions or shutting down; try again later".into(),
+            );
+        }
+        let now = self.clock.now();
+        let recent = self.process_actions.entry(agent_id.to_owned()).or_default();
+        while recent
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= Duration::from_secs(60))
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= PROCESS_ACTIONS_PER_MINUTE {
+            return Err("Too many process actions; wait a minute".into());
+        }
+        recent.push_back(now);
+        // Active includes a crashed process waiting for its scheduled retry:
+        // stopping it must cancel the retry, and starting it is a no-op.
+        let active = |actor: &Self| {
+            let entry = &actor.entries[&id];
+            let process = entry.process.as_ref().expect("process entry");
+            entry.session.is_some()
+                || process.retry_at.is_some()
+                || matches!(
+                    process.state,
+                    SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping
+                )
+        };
+        let was_active = active(self);
+        match action {
+            "started" if was_active => {
+                let mut result = self.process_json(id);
+                result["note"] = serde_json::json!("Already running or starting; nothing changed");
+                return Ok(result);
+            }
+            "stopped" if !was_active => {
+                let mut result = self.process_json(id);
+                result["note"] = serde_json::json!("Not running; nothing changed");
+                return Ok(result);
+            }
+            "started" => self.command(Command::Start(id)),
+            "restarted" => self.command(Command::Restart(id)),
+            _ => self.command(Command::Stop(id)),
+        }
+        // A start can bail out (ledger unavailable, previous instance still
+        // running) without moving; report that instead of a false success.
+        let state = self.entries[&id]
+            .process
+            .as_ref()
+            .map(|process| process.state.clone());
+        let moved = match action {
+            "stopped" => matches!(
+                state,
+                Some(SessionStatus::Stopping | SessionStatus::Stopped)
+            ),
+            _ => matches!(
+                state,
+                Some(SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping)
+            ),
+        };
+        if !moved {
+            let detail = match state {
+                Some(SessionStatus::Failed(reason)) => reason,
+                _ => "Tervy could not change this process; see its row in Tervy".into(),
+            };
+            let verb = match action {
+                "started" => "start",
+                "restarted" => "restart",
+                _ => "stop",
+            };
+            return Err(format!("Could not {verb} the process: {detail}"));
+        }
+        tracing::info!(agent = agent_name, process = %self.entries[&id].info.name, action, "agent controlled a process");
+        self.emit(CoreEvent::AgentProcessAction {
+            agent: agent_name.to_owned(),
+            process: self.entries[&id].info.name.clone(),
+            action,
+        });
+        let mut result = self.process_json(id);
+        result["requested"] = serde_json::json!(action);
+        Ok(result)
+    }
+
     fn mcp_request(&mut self, request: mcp::Request) {
         let authorized = self.entries.iter().find_map(|(id, entry)| {
             let runtime = entry.agent.as_ref()?;
@@ -1882,16 +2104,46 @@ impl Actor {
                 (
                     runtime.info.record.role.clone(),
                     runtime.info.record.name.clone(),
+                    *id,
+                    entry.info.project.clone(),
                 )
             })
         });
-        let Some((role, agent_name)) = authorized else {
+        let Some((role, agent_name, caller, project)) = authorized else {
             let _ = request.reply.send(mcp::Reply {
                 result: None,
                 error: Some("Agent session is no longer authorized".into()),
             });
             return;
         };
+        if matches!(
+            request.envelope.operation,
+            mcp::Operation::ListProcesses
+                | mcp::Operation::ReadProcessOutput { .. }
+                | mcp::Operation::StartProcess { .. }
+                | mcp::Operation::RestartProcess { .. }
+                | mcp::Operation::StopProcess { .. }
+        ) {
+            let result = self.mcp_process(
+                &request.envelope.operation,
+                &request.envelope.agent_id,
+                &agent_name,
+                role == agent::Role::Primary,
+                caller,
+                &project,
+            );
+            let _ = request.reply.send(match result {
+                Ok(value) => mcp::Reply {
+                    result: Some(value),
+                    error: None,
+                },
+                Err(error) => mcp::Reply {
+                    result: None,
+                    error: Some(error),
+                },
+            });
+            return;
+        }
         let write = matches!(
             request.envelope.operation,
             mcp::Operation::WriteSkill { .. }
@@ -2093,7 +2345,12 @@ impl Actor {
             | mcp::Operation::ReadSkillFile { .. }
             | mcp::Operation::WriteSkill { .. }
             | mcp::Operation::WriteSkillFile { .. }
-            | mcp::Operation::DeleteSkill { .. } => unreachable!(),
+            | mcp::Operation::DeleteSkill { .. }
+            | mcp::Operation::ListProcesses
+            | mcp::Operation::ReadProcessOutput { .. }
+            | mcp::Operation::StartProcess { .. }
+            | mcp::Operation::RestartProcess { .. }
+            | mcp::Operation::StopProcess { .. } => unreachable!(),
         };
         if result.is_ok() && matches!(request.envelope.operation, mcp::Operation::WriteNote { .. })
         {
@@ -3626,6 +3883,420 @@ mod tests {
         fn now(&self) -> Duration {
             self.0
         }
+    }
+    #[test]
+    fn mcp_process_tools_are_scoped_rate_limited_and_read_only_for_sides() {
+        let (sender, _) = mpsc::channel();
+        let (events, receiver) = async_channel::unbounded();
+        let mut actor = Actor::new(PathBuf::new(), None, sender, events);
+        actor.config = config::parse(
+            "[[projects]]\nid='p'\nname='Shop'\npath='/tmp'\n[[projects.processes]]\nid='web'\nname='Web'\ncommand='npm run dev'\n[[projects.processes]]\nid='horizon'\nname='Horizon'\ncommand='php artisan horizon'\n[[projects]]\nid='q'\nname='Other'\npath='/tmp'\n[[projects.processes]]\nid='secret'\nname='Secret'\ncommand='sleep 1'",
+            &PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        actor.sync_processes();
+        let agent = |actor: &mut Actor, role| {
+            let record = agent::Record {
+                id: uuid::Uuid::new_v4().to_string(),
+                project: "p".into(),
+                name: "Claude".into(),
+                cwd: PathBuf::from("/tmp"),
+                role,
+                launch_args: vec![],
+                provider: agent::Provider::Claude,
+                session_id: None,
+                parent: None,
+                snapshot_at: None,
+            };
+            let id = actor.agent_entry(record.clone(), agent::Request::New);
+            let entry = actor.entries.get_mut(&id).unwrap();
+            entry.info.launch = LaunchId(3);
+            entry.info.status = SessionStatus::Running;
+            entry.exited = false;
+            (record.id, entry.agent.as_ref().unwrap().token.clone())
+        };
+        let primary = agent(&mut actor, agent::Role::Primary);
+        let side = agent(&mut actor, agent::Role::Side);
+        while receiver.try_recv().is_ok() {}
+        let call = |actor: &mut Actor, who: &(String, String), operation| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            actor.mcp_request(mcp::Request {
+                envelope: mcp::Envelope {
+                    agent_id: who.0.clone(),
+                    launch: 3,
+                    token: who.1.clone(),
+                    operation,
+                },
+                reply,
+            });
+            receive.try_recv().unwrap()
+        };
+        let listed = call(&mut actor, &primary, mcp::Operation::ListProcesses)
+            .result
+            .unwrap();
+        assert_eq!(listed["project"], "Shop");
+        let names: Vec<_> = listed["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["horizon", "web"], "own project only, by name");
+        assert_eq!(listed["processes"][0]["status"], "stopped");
+        assert_eq!(listed["processes"][0]["command"], "php artisan horizon");
+        // Other projects' processes are invisible, by id or name.
+        for key in ["secret", "Secret", "nope"] {
+            let error = call(
+                &mut actor,
+                &primary,
+                mcp::Operation::ReadProcessOutput {
+                    process: key.into(),
+                    lines: 10,
+                    filter: None,
+                },
+            )
+            .error
+            .unwrap();
+            assert!(error.contains("No process"), "{error}");
+        }
+        // Names match case-insensitively; a never-started process has no output.
+        let output = call(
+            &mut actor,
+            &side,
+            mcp::Operation::ReadProcessOutput {
+                process: "HORIZON".into(),
+                lines: 10,
+                filter: Some("error".into()),
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(output["id"], "horizon");
+        assert_eq!(output["lines"], serde_json::json!([]));
+        // Side conversations may read but not control.
+        let error = call(
+            &mut actor,
+            &side,
+            mcp::Operation::StopProcess {
+                process: "web".into(),
+            },
+        )
+        .error
+        .unwrap();
+        assert!(error.contains("Read-only"), "{error}");
+        // Stopping a stopped process is a no-op, but still rate limited.
+        for _ in 0..PROCESS_ACTIONS_PER_MINUTE {
+            let reply = call(
+                &mut actor,
+                &primary,
+                mcp::Operation::StopProcess {
+                    process: "web".into(),
+                },
+            )
+            .result
+            .unwrap();
+            assert_eq!(reply["note"], "Not running; nothing changed");
+        }
+        let error = call(
+            &mut actor,
+            &primary,
+            mcp::Operation::StopProcess {
+                process: "web".into(),
+            },
+        )
+        .error
+        .unwrap();
+        assert!(error.contains("Too many"), "{error}");
+        actor.clock = Box::new(FakeClock(Duration::from_secs(61)));
+        // Without a session ledger the start fails in place: an error, no
+        // "started" claim and no notice.
+        let error = call(
+            &mut actor,
+            &primary,
+            mcp::Operation::StartProcess {
+                process: "web".into(),
+            },
+        )
+        .error
+        .unwrap();
+        assert!(
+            error.starts_with("Could not start the process: Session ledger unavailable"),
+            "{error}"
+        );
+        actor.recovery_pending = true;
+        let error = call(
+            &mut actor,
+            &primary,
+            mcp::Operation::StartProcess {
+                process: "web".into(),
+            },
+        )
+        .error
+        .unwrap();
+        assert!(error.contains("try again later"), "{error}");
+        // No-ops and refusals never raise the user-facing notice.
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event, CoreEvent::AgentProcessAction { .. }));
+        }
+    }
+    /// Real PTY: an agent starts a process, reads its output, restarts and
+    /// stops it, and each action raises the app notice.
+    #[test]
+    fn mcp_process_control_drives_a_real_process() {
+        let folder = std::env::temp_dir().join(format!("tervy-mcp-proc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (sender, messages) = mpsc::channel();
+        let (events, receiver) = async_channel::unbounded();
+        let mut actor = Actor::new(folder.join("config.toml"), None, sender, events);
+        actor.store = Some(Store::open(&folder.join("state.db")).unwrap());
+        actor.config = config::parse(
+            &format!(
+                "[[projects]]\nid='p'\nname='Shop'\npath={:?}\n[[projects.processes]]\nid='web'\nname='Web'\ncommand=\"printf 'boot ok\\\\nERROR one\\\\n'; sleep 30\"\nstop_timeout_secs=1\n",
+                folder.to_string_lossy()
+            ),
+            &folder,
+        )
+        .unwrap();
+        actor.sync_processes();
+        let record = agent::Record {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: "p".into(),
+            name: "Claude".into(),
+            cwd: folder.clone(),
+            role: agent::Role::Primary,
+            launch_args: vec![],
+            provider: agent::Provider::Claude,
+            session_id: None,
+            parent: None,
+            snapshot_at: None,
+        };
+        let id = actor.agent_entry(record.clone(), agent::Request::New);
+        let entry = actor.entries.get_mut(&id).unwrap();
+        entry.info.launch = LaunchId(3);
+        entry.info.status = SessionStatus::Running;
+        entry.exited = false;
+        let token = entry.agent.as_ref().unwrap().token.clone();
+        let call = |actor: &mut Actor, operation| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            actor.mcp_request(mcp::Request {
+                envelope: mcp::Envelope {
+                    agent_id: record.id.clone(),
+                    launch: 3,
+                    token: token.clone(),
+                    operation,
+                },
+                reply,
+            });
+            let reply = receive.try_recv().unwrap();
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+            reply.result.unwrap()
+        };
+        // Pump worker messages and timers until `done` holds.
+        let pump = |actor: &mut Actor, done: &dyn Fn(&mut Actor) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done(actor) {
+                assert!(std::time::Instant::now() < deadline, "timed out");
+                if let Ok(message) = messages.recv_timeout(Duration::from_millis(20)) {
+                    actor.message(message);
+                }
+                actor.timers();
+            }
+        };
+        let read = |actor: &mut Actor| {
+            call(
+                actor,
+                mcp::Operation::ReadProcessOutput {
+                    process: "web".into(),
+                    lines: 50,
+                    filter: None,
+                },
+            )
+        };
+        let status = |actor: &mut Actor| {
+            call(actor, mcp::Operation::ListProcesses)["processes"][0]["status"].clone()
+        };
+        assert_eq!(
+            call(
+                &mut actor,
+                mcp::Operation::StartProcess {
+                    process: "web".into()
+                }
+            )["requested"],
+            "started"
+        );
+        pump(&mut actor, &|actor| {
+            read(actor)["lines"]
+                .as_array()
+                .is_some_and(|lines| lines.iter().any(|l| l == "ERROR one"))
+        });
+        assert_eq!(status(&mut actor), "running");
+        let filtered = call(
+            &mut actor,
+            mcp::Operation::ReadProcessOutput {
+                process: "web".into(),
+                lines: 50,
+                filter: Some("error".into()),
+            },
+        );
+        assert_eq!(filtered["lines"], serde_json::json!(["ERROR one"]));
+        call(
+            &mut actor,
+            mcp::Operation::RestartProcess {
+                process: "web".into(),
+            },
+        );
+        pump(&mut actor, &|actor| {
+            read(actor)["lines"].as_array().is_some_and(|lines| {
+                lines.iter().filter(|l| *l == "boot ok").count() == 2
+                    && lines
+                        .iter()
+                        .any(|l| l.as_str().is_some_and(|l| l.contains("restarted after")))
+            })
+        });
+        call(
+            &mut actor,
+            mcp::Operation::StopProcess {
+                process: "web".into(),
+            },
+        );
+        pump(&mut actor, &|actor| status(actor) == "stopped");
+        // Output survives the stop for post-mortem reads.
+        assert!(
+            read(&mut actor)["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l == "ERROR one")
+        );
+        let mut actions = vec![];
+        while let Ok(event) = receiver.try_recv() {
+            if let CoreEvent::AgentProcessAction {
+                agent,
+                process,
+                action,
+            } = event
+            {
+                actions.push(format!("{agent} {action} {process}"));
+            }
+        }
+        assert_eq!(
+            actions,
+            [
+                "Claude started Web",
+                "Claude restarted Web",
+                "Claude stopped Web"
+            ]
+        );
+        drop(actor);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    /// A crashed process waiting on its retry has no session; stop must
+    /// still cancel the retry, and start must not double-start it.
+    #[test]
+    fn mcp_stop_cancels_a_scheduled_retry() {
+        let folder = std::env::temp_dir().join(format!("tervy-mcp-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (sender, messages) = mpsc::channel();
+        let (events, receiver) = async_channel::unbounded();
+        let mut actor = Actor::new(folder.join("config.toml"), None, sender, events);
+        actor.store = Some(Store::open(&folder.join("state.db")).unwrap());
+        actor.config = config::parse(
+            &format!(
+                "[[projects]]\nid='p'\nname='Shop'\npath={:?}\n[[projects.processes]]\nid='worker'\nname='Worker'\ncommand='exit 2'\nrestart={{policy='on-failure',max_retries=5}}\n",
+                folder.to_string_lossy()
+            ),
+            &folder,
+        )
+        .unwrap();
+        actor.sync_processes();
+        let record = agent::Record {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: "p".into(),
+            name: "Codex".into(),
+            cwd: folder.clone(),
+            role: agent::Role::Primary,
+            launch_args: vec![],
+            provider: agent::Provider::Codex,
+            session_id: None,
+            parent: None,
+            snapshot_at: None,
+        };
+        let id = actor.agent_entry(record.clone(), agent::Request::New);
+        let entry = actor.entries.get_mut(&id).unwrap();
+        entry.info.launch = LaunchId(3);
+        entry.info.status = SessionStatus::Running;
+        entry.exited = false;
+        let token = entry.agent.as_ref().unwrap().token.clone();
+        let call = |actor: &mut Actor, operation| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            actor.mcp_request(mcp::Request {
+                envelope: mcp::Envelope {
+                    agent_id: record.id.clone(),
+                    launch: 3,
+                    token: token.clone(),
+                    operation,
+                },
+                reply,
+            });
+            let reply = receive.try_recv().unwrap();
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+            reply.result.unwrap()
+        };
+        let worker = || mcp::Operation::StartProcess {
+            process: "worker".into(),
+        };
+        let pump_until = |actor: &mut Actor, done: &dyn Fn(&mut Actor) -> bool, secs| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while !done(actor) && std::time::Instant::now() < deadline {
+                if let Ok(message) = messages.recv_timeout(Duration::from_millis(20)) {
+                    actor.message(message);
+                }
+                actor.timers();
+            }
+            done(actor)
+        };
+        call(&mut actor, worker());
+        let listed =
+            |actor: &mut Actor| call(actor, mcp::Operation::ListProcesses)["processes"][0].clone();
+        assert!(pump_until(
+            &mut actor,
+            &|actor| listed(actor)["restart_scheduled"] == true,
+            20
+        ));
+        assert_eq!(listed(&mut actor)["status"], "failed");
+        let again = call(&mut actor, worker());
+        assert_eq!(
+            again["note"],
+            "Already running or starting; nothing changed"
+        );
+        let stopped = call(
+            &mut actor,
+            mcp::Operation::StopProcess {
+                process: "worker".into(),
+            },
+        );
+        assert_eq!(stopped["requested"], "stopped");
+        assert!(pump_until(
+            &mut actor,
+            &|actor| listed(actor)["status"] == "stopped",
+            20
+        ));
+        assert_eq!(listed(&mut actor)["restart_scheduled"], false);
+        // The canceled retry (1s backoff) must not fire.
+        assert!(!pump_until(
+            &mut actor,
+            &|actor| listed(actor)["status"] != "stopped",
+            3
+        ));
+        let actions: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter_map(|event| match event {
+                CoreEvent::AgentProcessAction { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, ["started", "stopped"]);
+        drop(actor);
+        let _ = std::fs::remove_dir_all(folder);
     }
     #[test]
     fn mcp_library_calls_require_live_launch_and_primary_role_for_writes() {

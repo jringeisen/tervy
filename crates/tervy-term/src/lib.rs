@@ -9,6 +9,7 @@ pub mod pty;
 pub mod search;
 pub mod snapshot;
 pub mod terminal;
+pub mod text;
 
 pub use alacritty_terminal::event::Event;
 pub use alacritty_terminal::grid::{Dimensions as GridDimensions, Scroll};

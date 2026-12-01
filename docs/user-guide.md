@@ -41,6 +41,11 @@ conversation resume and read-only side questions are integrated for Claude and
 Codex. Shell rows have a close
 button; process and agent rows keep their start/stop/resume and remove controls.
 
+Agents can read your project's process output and start, restart or stop its
+processes through Tervy's MCP tools, so you can ask “why did the dev server
+crash?” or “restart Horizon”. There is no confirmation step; each action shows a
+notice in the corner of the window. See [Processes and MCP](processes-mcp.md).
+
 ## Skills and notes
 
 The **Skills** section in the Library sidebar reads global agent skill folders.

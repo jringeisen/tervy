@@ -211,6 +211,12 @@ pub struct Workspace {
     customization_provider: Option<agent::Provider>,
     customization_preview: Option<tervy_core::customization::Preview>,
     customization_notice: Option<String>,
+    /// Short-lived notices for actions agents took (newest last).
+    toasts: Vec<(u64, String)>,
+    next_toast: u64,
+    /// Toasts whose dismiss timer waits for the window to be active.
+    toasts_waiting: Vec<u64>,
+    toast_activation: Option<Subscription>,
     /// Only the UI owns split presentation; each PTY remains actor-owned.
     /// UI-owned divider state survives renders; actor storage receives only the
     /// final width on mouse-up, never every pointer movement.
@@ -585,6 +591,10 @@ impl Workspace {
             customization_provider: None,
             customization_preview: None,
             customization_notice: None,
+            toasts: Vec::new(),
+            next_toast: 0,
+            toasts_waiting: Vec::new(),
+            toast_activation: None,
             sidebar_state: cx.new(|_| ResizableState::default()),
             sidebar_width: 300.,
             sidebar_collapsed: false,
@@ -999,6 +1009,11 @@ impl Workspace {
                 cx.notify();
             }
             CoreEvent::Notify(notice) => self.notify(notice, window),
+            CoreEvent::AgentProcessAction {
+                agent,
+                process,
+                action,
+            } => self.toast(format!("{agent} {action} {process}"), window, cx),
             CoreEvent::MemoryUsage(samples) => {
                 for (id, launch, bytes) in samples {
                     if self
@@ -4850,6 +4865,9 @@ impl Render for Workspace {
                     .pt(px(64.))
                     .child(div().w(px(560.)).max_w_full().h_auto().child(palette)),
             );
+        }
+        if !self.toasts.is_empty() {
+            body = body.child(self.render_toasts(cx));
         }
         if let Some(notice) = &self.customization_notice {
             body = body.child(

@@ -105,7 +105,30 @@ pub enum Operation {
     EditMeeting {
         edit: MeetingEdit,
     },
+    /// Processes of the calling agent's project.
+    ListProcesses,
+    ReadProcessOutput {
+        process: String,
+        lines: usize,
+        filter: Option<String>,
+    },
+    StartProcess {
+        process: String,
+    },
+    RestartProcess {
+        process: String,
+    },
+    StopProcess {
+        process: String,
+    },
 }
+
+/// Lines and text returned by one read_process_output call.
+pub const MAX_OUTPUT_LINES: usize = 2000;
+/// About 12k tokens: stays under agent CLIs' MCP output limits (Claude Code
+/// defaults to 25k tokens) even though replies carry text and structured
+/// copies.
+pub const MAX_OUTPUT_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -303,7 +326,34 @@ fn tools(read_only: bool) -> Vec<Value> {
             &["id"],
         ),
     ];
+    result.push(tool(
+        "list_processes",
+        "List the configured processes of your Tervy project (dev servers, queues, watchers) with status, last exit code and whether a restart is scheduled. Use the id with the other process tools.",
+        json!({}),
+        &[],
+    ));
+    result.push(tool(
+        "read_process_output",
+        "Read recent output of one of your project's processes as plain text, newest last. Optional filter keeps only lines containing it (case-insensitive). Includes output from before a restart; restarts appear as '── restarted after exit N ──' lines.",
+        json!({"process":{"type":"string","description":"Process id or name from list_processes"},"lines":{"type":"integer","minimum":1,"maximum":MAX_OUTPUT_LINES},"filter":{"type":"string"}}),
+        &["process"],
+    ));
     if !read_only {
+        for (name, verb) in [
+            ("start_process", "Start a stopped process"),
+            (
+                "restart_process",
+                "Restart a process (stop, then start; starts it if stopped)",
+            ),
+            ("stop_process", "Stop a running process"),
+        ] {
+            result.push(tool(
+                name,
+                &format!("{verb} in your Tervy project. Returns once requested; check list_processes for the new status. The user sees a notice in Tervy for every process you control."),
+                json!({"process":{"type":"string","description":"Process id or name from list_processes"}}),
+                &["process"],
+            ));
+        }
         result.push(tool("write_note", "Create or update a scratchpad note. Updates require id and expected_revision from read_note.", json!({"id":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"expected_revision":{"type":"integer","minimum":1}}), &["title","body"]));
         result.push(tool(
             "delete_note",
@@ -524,6 +574,37 @@ pub fn run_stdio() {
                             edit.validate().map_err(|_| "Invalid meeting edit input")?;
                             Ok(Operation::EditMeeting { edit })
                         }),
+                    "list_processes" => Ok(Operation::ListProcesses),
+                    "read_process_output" => match args.get("process").and_then(Value::as_str) {
+                        Some(process) => Ok(Operation::ReadProcessOutput {
+                            process: process.into(),
+                            lines: args
+                                .get("lines")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(200)
+                                .clamp(1, MAX_OUTPUT_LINES as u64)
+                                as usize,
+                            filter: args
+                                .get("filter")
+                                .and_then(Value::as_str)
+                                .filter(|filter| !filter.is_empty())
+                                .map(|filter| filter.chars().take(200).collect()),
+                        }),
+                        None => Err("Missing process"),
+                    },
+                    "start_process" | "restart_process" | "stop_process" if !read_only => {
+                        match args.get("process").and_then(Value::as_str) {
+                            Some(process) => {
+                                let process = process.to_string();
+                                Ok(match name {
+                                    "start_process" => Operation::StartProcess { process },
+                                    "restart_process" => Operation::RestartProcess { process },
+                                    _ => Operation::StopProcess { process },
+                                })
+                            }
+                            None => Err("Missing process"),
+                        }
+                    }
                     _ => Err("Unknown or unavailable tool"),
                 };
                 let reply = operation.map(call).unwrap_or_else(|error| Reply {
@@ -598,7 +679,9 @@ mod tests {
                 "list_notes",
                 "read_note",
                 "list_meetings",
-                "read_meeting"
+                "read_meeting",
+                "list_processes",
+                "read_process_output"
             ]
         );
         assert_eq!(
@@ -611,6 +694,11 @@ mod tests {
                 "read_note",
                 "list_meetings",
                 "read_meeting",
+                "list_processes",
+                "read_process_output",
+                "start_process",
+                "restart_process",
+                "stop_process",
                 "write_note",
                 "delete_note",
                 "write_skill",
