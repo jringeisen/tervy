@@ -51,7 +51,11 @@ pub(crate) fn prepare(term: &mut Term<EventProxy>, separator: &str) {
     term.unset_mode(NamedMode::Insert.into());
     term.unset_mode(NamedMode::LineFeedNewLine.into());
     term.unset_keypad_application_mode();
+    // DECSTBM homes the cursor; keep it after the old output instead, or the
+    // separator and new process output overwrite the top of the screen.
+    let cursor = term.grid().cursor.point;
     term.set_scrolling_region(1, None);
+    term.goto(cursor.line.0, cursor.column.0);
     term.set_cursor_style(None);
     term.set_scp(ScpCharPath::LTR, ScpUpdateMode::ImplementationDependant);
     term.terminal_attribute(Attr::Reset);
@@ -91,5 +95,34 @@ fn append(term: &mut Term<EventProxy>, text: &str) {
         } else if !ch.is_control() {
             term.input(ch);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::Dimensions as Size;
+    use alacritty_terminal::vte::ansi::Processor;
+
+    #[test]
+    fn separator_follows_old_output_instead_of_overwriting_the_top() {
+        let (proxy, _events) = EventProxy::new();
+        let mut term = Term::new(Default::default(), &Size::default(), proxy);
+        let mut parser: Processor = Processor::new();
+        let old: String = (0..40).map(|n| format!("line {n:02}\r\n")).collect();
+        parser.advance(&mut term, old.as_bytes());
+        prepare(&mut term, "── restarted ──");
+        parser.advance(&mut term, b"NEW OUTPUT\r\n");
+        let text = term.bounds_to_string(
+            Point::new(term.topmost_line(), Column(0)),
+            Point::new(term.bottommost_line(), term.last_column()),
+        );
+        let lines: Vec<_> = text.lines().map(str::trim_end).collect();
+        for n in 0..40 {
+            assert!(lines.contains(&format!("line {n:02}").as_str()), "{text}");
+        }
+        let separator = lines.iter().position(|l| *l == "── restarted ──").unwrap();
+        assert!(lines[..separator].contains(&"line 39"), "{text}");
+        assert_eq!(lines[separator + 1], "NEW OUTPUT", "{text}");
     }
 }
