@@ -105,6 +105,14 @@ pub enum Operation {
     EditMeeting {
         edit: MeetingEdit,
     },
+    /// Timers on the calling agent's own session.
+    SetTimer {
+        request: crate::timers::Request,
+    },
+    ListTimers,
+    CancelTimer {
+        id: u64,
+    },
     /// Prompt templates visible in the calling agent's project.
     ListTemplates {
         query: String,
@@ -455,6 +463,24 @@ fn tools(read_only: bool) -> Vec<Value> {
             ));
         }
         result.push(tool(
+            "set_timer",
+            "Schedule a message to be typed into your own Tervy session later, as if the user sent it: a reminder to check on something, or a periodic task. delay_minutes (0–1440) before the first send; it is always delivered once you have finished your turn, never while you are working or waiting for approval. every_minutes (5–1440) repeats it. At most 10 timers an hour. The user is told about every timer you set and can cancel it. Timers end when Tervy quits.",
+            json!({"message":{"type":"string"},"delay_minutes":{"type":"integer","minimum":0,"maximum":crate::timers::MAX_DELAY_MINUTES},"when_idle":{"type":"boolean"},"every_minutes":{"type":"integer","minimum":crate::timers::MIN_REPEAT_MINUTES,"maximum":crate::timers::MAX_DELAY_MINUTES}}),
+            &["message", "delay_minutes"],
+        ));
+        result.push(tool(
+            "list_timers",
+            "List the timers scheduled on your own session: id, message, when, and who set it.",
+            json!({}),
+            &[],
+        ));
+        result.push(tool(
+            "cancel_timer",
+            "Cancel one of the timers on your own session by id.",
+            json!({"id":{"type":"integer","minimum":1}}),
+            &["id"],
+        ));
+        result.push(tool(
             "write_todo",
             "Create a todo (title required) or update one (id and expected_revision from list_todos/read_todo required; fields you leave out keep their value). status: todo, in_progress, blocked (waiting on something outside the list), done. blocked_by: IDs of this project's todos that must be done first; replaces the whole list. Set in_progress when you start a todo and done when you finish it.",
             json!({"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"title":{"type":"string"},"body":{"type":"string"},"status":{"type":"string","enum":["todo","in_progress","blocked","done"]},"blocked_by":{"type":"array","items":{"type":"string"},"maxItems":crate::todos::MAX_BLOCKERS}}),
@@ -724,6 +750,33 @@ pub fn run_stdio() {
                                 }),
                             }
                         }
+                        "set_timer" if !read_only => {
+                            match (
+                                args.get("message").and_then(Value::as_str),
+                                args.get("delay_minutes").and_then(Value::as_u64),
+                            ) {
+                                (Some(message), Some(delay)) => Ok(Operation::SetTimer {
+                                    request: crate::timers::Request {
+                                        message: message.into(),
+                                        delay_minutes: delay,
+                                        when_idle: args
+                                            .get("when_idle")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                        every_minutes: args
+                                            .get("every_minutes")
+                                            .and_then(Value::as_u64),
+                                    },
+                                }),
+                                _ => Err("Missing message or delay_minutes"),
+                            }
+                        }
+                        "list_timers" if !read_only => Ok(Operation::ListTimers),
+                        "cancel_timer" if !read_only => args
+                            .get("id")
+                            .and_then(Value::as_u64)
+                            .map(|id| Operation::CancelTimer { id })
+                            .ok_or("Missing timer ID"),
                         "list_templates" => Ok(Operation::ListTemplates {
                             query: args
                                 .get("query")
@@ -890,6 +943,9 @@ mod tests {
                 "start_process",
                 "restart_process",
                 "stop_process",
+                "set_timer",
+                "list_timers",
+                "cancel_timer",
                 "write_todo",
                 "comment_todo",
                 "write_note",

@@ -19,6 +19,8 @@ mod skills_view;
 mod teams_smoke;
 mod templates_smoke;
 mod templates_view;
+mod timers_smoke;
+mod timers_view;
 mod todos_smoke;
 mod todos_view;
 use crate::terminal_view::TerminalView;
@@ -121,6 +123,8 @@ enum PaletteAction {
     ToggleSidebar,
     OpenUrl(String),
     InsertTemplate(String),
+    SetTimer,
+    CancelTimer(u64),
 }
 
 pub struct Workspace {
@@ -154,6 +158,9 @@ pub struct Workspace {
     template_fill: Option<templates_view::TemplateFill>,
     /// The visible session that had keyboard focus when the palette opened.
     palette_target: Option<SessionId>,
+    timers: Vec<tervy_core::supervisor::TimerInfo>,
+    timers_received: std::time::Instant,
+    timer_form: Option<timers_view::TimerForm>,
     /// Project shown in Library → Todos; None follows the active project.
     todo_project: Option<String>,
     /// Project the current `todo_items` were requested for.
@@ -497,6 +504,10 @@ impl Workspace {
                     this.smoke_modal_focus(window, cx);
                     return;
                 }
+                if this.perf_layout == "timers" {
+                    this.smoke_timers(window, cx);
+                    return;
+                }
                 if this.perf_layout == "templates" {
                     this.smoke_templates(window, cx);
                     return;
@@ -623,6 +634,9 @@ impl Workspace {
             template_body_input,
             template_fill: None,
             palette_target: None,
+            timers: Vec::new(),
+            timers_received: std::time::Instant::now(),
+            timer_form: None,
             todo_project: None,
             todo_listed: None,
             todo_items: Vec::new(),
@@ -1147,6 +1161,12 @@ impl Workspace {
                 cx.notify();
             }
             CoreEvent::Notify(notice) => self.notify(notice, window),
+            CoreEvent::TimersChanged(timers) => {
+                self.timers = timers;
+                self.timers_received = std::time::Instant::now();
+                cx.notify();
+            }
+            CoreEvent::Notice(text) => self.toast(text, window, cx),
             CoreEvent::AgentProcessAction {
                 agent,
                 process,
@@ -2953,6 +2973,10 @@ impl Workspace {
             for (label, id) in self.palette_template_entries() {
                 actions.push((label, PaletteAction::InsertTemplate(id)));
             }
+            actions.push(("Set Timer…".into(), PaletteAction::SetTimer));
+        }
+        for (label, id) in self.timer_entries() {
+            actions.push((label, PaletteAction::CancelTimer(id)));
         }
         actions.push(("Setup and Prerequisites".into(), PaletteAction::Setup));
         actions.push(("Reload Configuration".into(), PaletteAction::Reload));
@@ -2987,6 +3011,8 @@ impl Workspace {
             PaletteAction::New => self.new_terminal(&NewTerminal, window, cx),
             PaletteAction::NewNote => self.show_new_note_modal(&NewNote, window, cx),
             PaletteAction::InsertTemplate(id) => self.insert_template(id, window, cx),
+            PaletteAction::SetTimer => self.show_timer_form(window, cx),
+            PaletteAction::CancelTimer(id) => self.core.send(CoreCommand::CancelTimer(id)),
             PaletteAction::TerminalPreset(project, name) => self
                 .core
                 .send(CoreCommand::NewTerminalPreset { project, name }),
@@ -3065,6 +3091,7 @@ impl Workspace {
             && self.customization_provider.is_none()
             && self.agent_launch.is_none()
             && self.template_fill.is_none()
+            && self.timer_form.is_none()
         {
             self.restore_focus(window, cx);
         }
@@ -4986,7 +5013,10 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .key_context("Workspace")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.template_fill.is_some() {
+                if event.keystroke.key == "escape" && this.timer_form.is_some() {
+                    this.cancel_timer_form(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.template_fill.is_some() {
                     this.cancel_template_fill(window, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.teams_prompt_open {
@@ -5154,6 +5184,9 @@ impl Render for Workspace {
             body = body.child(self.render_toasts(cx));
         }
         if let Some(dialog) = self.template_fill_dialog(cx) {
+            body = body.child(dialog);
+        }
+        if let Some(dialog) = self.timer_dialog(cx) {
             body = body.child(dialog);
         }
         if let Some(notice) = &self.customization_notice {

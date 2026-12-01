@@ -5,7 +5,7 @@ use crate::config::{self, Config};
 use crate::env::ShellEnvironment;
 use crate::{
     agent::{self, AgentProvider},
-    ipc, layout, mcp, meetings, notes, skills, templates, todos,
+    ipc, layout, mcp, meetings, notes, skills, templates, timers, todos,
 };
 use crate::{
     process,
@@ -33,6 +33,29 @@ pub enum SessionStatus {
     Exited { code: Option<i32> },
     Failed(String),
 }
+/// A scheduled timer as the app lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerInfo {
+    pub id: u64,
+    pub session: SessionId,
+    pub created_by: String,
+    pub message: String,
+    /// Time left until the next send when this list was published; the app
+    /// counts down from its own clock.
+    pub due_in: Duration,
+    pub waiting: bool,
+    pub when_idle: bool,
+    pub every_minutes: Option<u64>,
+}
+
+/// set_timer calls allowed per agent per hour: an agent re-arming a timer
+/// every turn cannot run unattended for long.
+const AGENT_TIMERS_PER_HOUR: usize = 10;
+
+/// Return goes in its own write after the pasted text: TUIs that read a
+/// paste as one block would otherwise take the Return as part of it.
+const TIMER_ENTER_DELAY: Duration = Duration::from_millis(150);
+
 /// MCP start/restart/stop calls allowed per agent per minute.
 const PROCESS_ACTIONS_PER_MINUTE: usize = 20;
 
@@ -90,6 +113,12 @@ pub enum Command {
     },
     DeleteMeetingAudio(String),
     DeleteMeeting(String),
+    /// Type a message into a session later; see timers.rs.
+    SetTimer {
+        session: SessionId,
+        request: timers::Request,
+    },
+    CancelTimer(u64),
     /// All prompt templates; replies are Template* events.
     ListTemplates,
     WriteTemplate(templates::Write),
@@ -308,6 +337,11 @@ pub enum CoreEvent {
         id: String,
     },
     TodoError(String),
+    /// Every scheduled timer, after any change.
+    TimersChanged(Vec<TimerInfo>),
+    /// Something the user should see in passing: a timer sent, an agent set
+    /// a timer, a timer could not be delivered.
+    Notice(String),
     TemplatesListed(Vec<templates::Template>),
     TemplateSaved(templates::Template),
     TemplateError(String),
@@ -541,6 +575,14 @@ struct Entry {
     exited: bool,
 }
 struct Actor {
+    scheduled: timers::Timers,
+    /// Codex agents whose Idle came from the inactivity guess, not a
+    /// reported turn end; that never releases a "when idle" timer.
+    guessed_idle: BTreeSet<SessionId>,
+    /// Recent set_timer calls per agent ID, for rate limiting.
+    timer_sets: BTreeMap<String, std::collections::VecDeque<Duration>>,
+    /// Return keys owed to sessions that just received a timer's text.
+    timer_enters: Vec<(Duration, SessionId, LaunchId)>,
     /// Recent MCP process-control actions per agent ID, for rate limiting.
     process_actions: BTreeMap<String, std::collections::VecDeque<Duration>>,
     /// `changed` takes `&self`; notification state is its only mutation.
@@ -625,6 +667,10 @@ impl Actor {
             skills_due: None,
             notifier: Default::default(),
             process_actions: BTreeMap::new(),
+            scheduled: timers::Timers::default(),
+            guessed_idle: BTreeSet::new(),
+            timer_sets: BTreeMap::new(),
+            timer_enters: Vec::new(),
         }
     }
     fn emit(&self, event: CoreEvent) {
@@ -816,6 +862,8 @@ impl Actor {
                 .chain(self.pending_skill_deletes.values().map(|(_, due)| *due))
                 .chain(self.shutdown_deadline)
                 .chain(self.notifier.borrow().next_due())
+                .chain(self.scheduled.next_due())
+                .chain(self.timer_enters.iter().map(|(due, _, _)| *due))
                 .min();
             let message = match next {
                 Some(deadline) => match receiver.recv_timeout(deadline.saturating_sub(now)) {
@@ -1011,6 +1059,7 @@ impl Actor {
                             self.removing.remove(&id);
                             self.entries.remove(&id);
                             self.notifier.borrow_mut().forget(id);
+                            self.drop_timers(id);
                             self.emit(CoreEvent::SessionClosed(id));
                         } else {
                             self.changed(id);
@@ -1191,6 +1240,16 @@ impl Actor {
                 request_id,
                 approved,
             } => self.resolve_skill_delete(request_id, approved),
+            Command::SetTimer { session, request } => {
+                if let Err(error) = self.set_timer(session, "You", request) {
+                    self.emit(CoreEvent::Notice(error));
+                }
+            }
+            Command::CancelTimer(id) => {
+                if self.scheduled.cancel(id).is_some() {
+                    self.timers_changed();
+                }
+            }
             Command::ListTemplates => self.list_templates(),
             Command::WriteTemplate(write) => {
                 match self
@@ -2215,6 +2274,239 @@ impl Actor {
         Ok(result)
     }
 
+    /// Timer tools act only on the calling agent's own session.
+    fn mcp_timer(
+        &mut self,
+        operation: &mcp::Operation,
+        agent_id: &str,
+        agent_name: &str,
+        caller: SessionId,
+    ) -> Result<serde_json::Value, String> {
+        let now = self.clock.now();
+        let describe = |timer: &timers::Timer| {
+            serde_json::json!({
+                "id": timer.id,
+                "message": timer.request.message,
+                "when": timers::describe(timer, now),
+                "set_by": timer.created_by,
+            })
+        };
+        match operation {
+            mcp::Operation::ListTimers => Ok(serde_json::Value::Array(
+                self.scheduled
+                    .for_session(caller)
+                    .into_iter()
+                    .map(describe)
+                    .collect(),
+            )),
+            mcp::Operation::SetTimer { request } => {
+                // Agents only see their own status, so their timers always
+                // wait for a finished turn; that needs a reporting agent.
+                if !self.tracks_idle(caller) {
+                    return Err(
+                        "Timers need an agent that reports when it is idle (Claude Code or Codex)"
+                            .into(),
+                    );
+                }
+                let recent = self.timer_sets.entry(agent_id.to_owned()).or_default();
+                while recent
+                    .front()
+                    .is_some_and(|at| now.saturating_sub(*at) >= Duration::from_secs(3600))
+                {
+                    recent.pop_front();
+                }
+                if recent.len() >= AGENT_TIMERS_PER_HOUR {
+                    return Err(format!(
+                        "At most {AGENT_TIMERS_PER_HOUR} timers an hour; ask the user to set more"
+                    ));
+                }
+                recent.push_back(now);
+                let request = timers::Request {
+                    when_idle: true,
+                    ..request.clone()
+                };
+                let timer = self.set_timer(caller, agent_name, request)?;
+                self.emit(CoreEvent::Notice(format!(
+                    "{agent_name} set a timer on itself: “{}” {}. Cancel it in Cmd-P.",
+                    short(&timer.request.message),
+                    timers::describe(&timer, now)
+                )));
+                Ok(describe(&timer))
+            }
+            mcp::Operation::CancelTimer { id } => {
+                if !self
+                    .scheduled
+                    .for_session(caller)
+                    .iter()
+                    .any(|timer| timer.id == *id)
+                {
+                    return Err(format!("No timer {id} on your session; call list_timers"));
+                }
+                self.scheduled.cancel(*id);
+                self.timers_changed();
+                Ok(serde_json::json!({ "cancelled": id }))
+            }
+            _ => Err("Not a timer operation".into()),
+        }
+    }
+
+    fn timers_changed(&self) {
+        let now = self.clock.now();
+        let items = self
+            .scheduled
+            .all()
+            .iter()
+            .map(|timer| TimerInfo {
+                id: timer.id,
+                session: timer.session,
+                created_by: timer.created_by.clone(),
+                message: timer.request.message.clone(),
+                due_in: timer.due.saturating_sub(now),
+                waiting: timer.waiting,
+                when_idle: timer.request.when_idle,
+                every_minutes: timer.request.every_minutes,
+            })
+            .collect();
+        self.emit(CoreEvent::TimersChanged(items));
+    }
+
+    /// Whether "when idle" can be honored: only agents that report turns.
+    fn tracks_idle(&self, session: SessionId) -> bool {
+        self.entries
+            .get(&session)
+            .and_then(|entry| entry.agent.as_ref())
+            .is_some_and(|agent| agent.info.record.provider.tracks_sessions())
+    }
+
+    fn set_timer(
+        &mut self,
+        session: SessionId,
+        created_by: &str,
+        request: timers::Request,
+    ) -> Result<timers::Timer, String> {
+        if !self.entries.contains_key(&session) || self.removing.contains(&session) {
+            return Err("That session is gone".into());
+        }
+        if request.when_idle && !self.tracks_idle(session) {
+            return Err("“When idle” needs a Claude or Codex agent; use a delay instead".into());
+        }
+        let timer = self
+            .scheduled
+            .add(session, created_by, request, self.clock.now())?;
+        self.timers_changed();
+        Ok(timer)
+    }
+
+    fn drop_timers(&mut self, session: SessionId) {
+        self.timer_enters.retain(|(_, id, _)| *id != session);
+        if !self.scheduled.drop_session(session).is_empty() {
+            self.timers_changed();
+        }
+    }
+
+    /// Type due timers' text (Return follows separately), then send owed
+    /// Returns.
+    fn run_timers(&mut self) {
+        let now = self.clock.now();
+        // A guessed Codex idle stops being a guess once the status moves.
+        self.guessed_idle.retain(|id| {
+            self.entries
+                .get(id)
+                .and_then(|entry| entry.agent.as_ref())
+                .is_some_and(|agent| agent.info.status == agent::Status::Idle)
+        });
+        let readiness: BTreeMap<SessionId, timers::Readiness> = self
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let agent = entry.agent.as_ref()?;
+                Some((
+                    *id,
+                    match agent.info.status {
+                        agent::Status::NeedsApproval | agent::Status::Attention => {
+                            timers::Readiness::Blocked
+                        }
+                        // A failed turn has ended: the agent waits for input.
+                        agent::Status::Idle | agent::Status::TurnFailed
+                            if !self.guessed_idle.contains(id) =>
+                        {
+                            timers::Readiness::Idle
+                        }
+                        _ => timers::Readiness::Busy,
+                    },
+                ))
+            })
+            .collect();
+        let was_waiting = self.scheduled.all().iter().filter(|t| t.waiting).count();
+        let fires = self.scheduled.take_due(now, |id| {
+            readiness
+                .get(&id)
+                .copied()
+                .unwrap_or(timers::Readiness::Idle)
+        });
+        let mut changed = !fires.is_empty()
+            || self.scheduled.all().iter().filter(|t| t.waiting).count() != was_waiting;
+        for fire in fires {
+            let target = self.entries.get(&fire.session).and_then(|entry| {
+                let session = entry.session.as_ref().filter(|_| !entry.exited)?;
+                Some((
+                    session.handle.clone(),
+                    entry.info.launch,
+                    entry.info.name.clone(),
+                ))
+            });
+            let Some((handle, launch, name)) = target else {
+                self.scheduled.drop_session(fire.session);
+                changed = true;
+                self.emit(CoreEvent::Notice(format!(
+                    "Timer not sent: “{}”: the session is not running",
+                    short(&fire.message)
+                )));
+                continue;
+            };
+            let mode = handle.mode();
+            if fire.message.contains(['\n', '\r'])
+                && !mode.contains(tervy_term::TermMode::BRACKETED_PASTE)
+            {
+                self.scheduled.cancel(fire.timer);
+                self.emit(CoreEvent::Notice(format!(
+                    "Timer not sent to {name}: it would run each line of a multi-line message"
+                )));
+                continue;
+            }
+            handle.write(tervy_term::keys::paste(&fire.message, mode));
+            self.timer_enters
+                .push((now + TIMER_ENTER_DELAY, fire.session, launch));
+            tracing::info!(session = fire.session.0, by = %fire.created_by, "timer sent");
+            self.emit(CoreEvent::Notice(format!(
+                "Timer sent to {name}: “{}”",
+                short(&fire.message)
+            )));
+        }
+        let owed: Vec<_> = self
+            .timer_enters
+            .iter()
+            .filter(|(due, _, _)| *due <= now)
+            .copied()
+            .collect();
+        self.timer_enters.retain(|(due, _, _)| *due > now);
+        for (_, id, launch) in owed {
+            let handle = self.entries.get(&id).and_then(|entry| {
+                (entry.info.launch == launch && !entry.exited)
+                    .then(|| entry.session.as_ref().map(|s| s.handle.clone()))
+                    .flatten()
+            });
+            if let Some(handle) = handle {
+                handle.write(b"\r".to_vec());
+                // As if typed: Codex infers its busy state from input.
+                self.agent_input(id, launch, Some(true));
+            }
+        }
+        if changed {
+            self.timers_changed();
+        }
+    }
+
     fn todo_store(&self) -> Result<&Store, String> {
         self.store
             .as_ref()
@@ -2271,6 +2563,34 @@ impl Actor {
             });
             return;
         };
+        if matches!(
+            request.envelope.operation,
+            mcp::Operation::SetTimer { .. }
+                | mcp::Operation::ListTimers
+                | mcp::Operation::CancelTimer { .. }
+        ) {
+            let result = if role == agent::Role::Primary {
+                self.mcp_timer(
+                    &request.envelope.operation,
+                    &request.envelope.agent_id,
+                    &agent_name,
+                    caller,
+                )
+            } else {
+                Err("Read-only agents cannot set timers".into())
+            };
+            let _ = request.reply.send(match result {
+                Ok(value) => mcp::Reply {
+                    result: Some(value),
+                    error: None,
+                },
+                Err(error) => mcp::Reply {
+                    result: None,
+                    error: Some(error),
+                },
+            });
+            return;
+        }
         if matches!(
             request.envelope.operation,
             mcp::Operation::ListProcesses
@@ -2562,7 +2882,10 @@ impl Actor {
             | mcp::Operation::ReadProcessOutput { .. }
             | mcp::Operation::StartProcess { .. }
             | mcp::Operation::RestartProcess { .. }
-            | mcp::Operation::StopProcess { .. } => unreachable!(),
+            | mcp::Operation::StopProcess { .. }
+            | mcp::Operation::SetTimer { .. }
+            | mcp::Operation::ListTimers
+            | mcp::Operation::CancelTimer { .. } => unreachable!(),
         };
         if result.is_ok() && matches!(request.envelope.operation, mcp::Operation::WriteNote { .. })
         {
@@ -3498,6 +3821,7 @@ impl Actor {
                 if previous != runtime.info.status {
                     // An expired guess is not a finished turn.
                     self.notifier.borrow_mut().quiet_next(*id);
+                    self.guessed_idle.insert(*id);
                     changed.push(*id);
                 }
             } else {
@@ -3851,6 +4175,7 @@ impl Actor {
             self.removing.remove(&id);
             self.entries.remove(&id);
             self.notifier.borrow_mut().forget(id);
+            self.drop_timers(id);
             self.emit(CoreEvent::SessionClosed(id));
         } else if entry.restart {
             if let Some(runtime) = &mut entry.process {
@@ -3952,6 +4277,7 @@ impl Actor {
         for notice in due {
             self.emit(CoreEvent::Notify(notice));
         }
+        self.run_timers();
         self.decay_agents();
         let now = self.clock.now();
         let expired: Vec<_> = self
@@ -4066,6 +4392,16 @@ impl Actor {
             }
         }
     }
+}
+
+/// The start of a message, for one-line notices.
+fn short(message: &str) -> String {
+    let line = message.lines().next().unwrap_or_default();
+    let mut text: String = line.chars().take(60).collect();
+    if text.len() < message.len() {
+        text.push('…');
+    }
+    text
 }
 
 // Opt-in M1/M2 measurement programs share the production spawn/lifecycle path.
@@ -4398,6 +4734,357 @@ mod tests {
                 "Claude restarted Web",
                 "Claude stopped Web"
             ]
+        );
+        drop(actor);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    #[test]
+    fn agent_timers_never_answer_prompts_wait_for_real_idle_and_are_limited() {
+        let (sender, _) = mpsc::channel();
+        let (events, receiver) = async_channel::unbounded();
+        let mut actor = Actor::new(PathBuf::new(), None, sender, events);
+        actor.clock = Box::new(FakeClock(Duration::from_secs(1000)));
+        let agent = |actor: &mut Actor, provider| {
+            let record = agent::Record {
+                id: uuid::Uuid::new_v4().to_string(),
+                project: "p".into(),
+                name: "Agent".into(),
+                cwd: PathBuf::from("/tmp"),
+                role: agent::Role::Primary,
+                launch_args: vec![],
+                provider,
+                session_id: None,
+                parent: None,
+                snapshot_at: None,
+            };
+            let id = actor.agent_entry(record.clone(), agent::Request::New);
+            let entry = actor.entries.get_mut(&id).unwrap();
+            entry.info.launch = LaunchId(4);
+            entry.info.status = SessionStatus::Running;
+            entry.exited = false;
+            (record.id, entry.agent.as_ref().unwrap().token.clone(), id)
+        };
+        let call = |actor: &mut Actor, who: &(String, String, SessionId), operation| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            actor.mcp_request(mcp::Request {
+                envelope: mcp::Envelope {
+                    agent_id: who.0.clone(),
+                    launch: 4,
+                    token: who.1.clone(),
+                    operation,
+                },
+                reply,
+            });
+            receive.try_recv().unwrap()
+        };
+        let set = |delay| mcp::Operation::SetTimer {
+            request: timers::Request {
+                message: "continue".into(),
+                delay_minutes: delay,
+                when_idle: false,
+                every_minutes: None,
+            },
+        };
+        let gemini = agent(&mut actor, agent::Provider::Gemini);
+        assert!(
+            call(&mut actor, &gemini, set(0))
+                .error
+                .unwrap()
+                .contains("reports when it is idle")
+        );
+        let codex = agent(&mut actor, agent::Provider::Codex);
+        let timer = call(&mut actor, &codex, set(0)).result.unwrap();
+        assert!(
+            actor.scheduled.all()[0].request.when_idle,
+            "agent timers always wait for idle"
+        );
+        let status = |actor: &mut Actor, status| {
+            actor
+                .entries
+                .get_mut(&codex.2)
+                .unwrap()
+                .agent
+                .as_mut()
+                .unwrap()
+                .info
+                .status = status;
+        };
+        // A plain user timer too: approval and attention prompts hold both.
+        actor.command(Command::SetTimer {
+            session: codex.2,
+            request: timers::Request {
+                message: "user".into(),
+                delay_minutes: 0,
+                when_idle: false,
+                every_minutes: None,
+            },
+        });
+        for blocking in [agent::Status::NeedsApproval, agent::Status::Attention] {
+            status(&mut actor, blocking);
+            actor.timers();
+            assert_eq!(
+                actor.scheduled.all().len(),
+                2,
+                "nothing sent while the agent asks"
+            );
+            assert!(actor.scheduled.all().iter().all(|t| t.waiting));
+            actor.clock = Box::new(FakeClock(actor.clock.now() + timers::IDLE_RECHECK));
+        }
+        // This fixture has no PTY, so a sent timer would drop the session's
+        // timers; keep only the agent's for the idle checks.
+        let user = actor
+            .scheduled
+            .all()
+            .iter()
+            .find(|t| t.request.message == "user")
+            .unwrap()
+            .id;
+        actor.scheduled.cancel(user);
+        // Codex's inactivity guess is not a finished turn.
+        status(&mut actor, agent::Status::Idle);
+        actor.guessed_idle.insert(codex.2);
+        actor.timers();
+        assert_eq!(actor.scheduled.all().len(), 1);
+        assert_eq!(actor.scheduled.all()[0].id, timer["id"].as_u64().unwrap());
+        assert!(
+            actor.scheduled.all()[0].waiting,
+            "guessed idle holds the agent's timer"
+        );
+        // A real Idle (status moved, then came back) releases it.
+        status(&mut actor, agent::Status::ActiveInferred);
+        actor.timers();
+        status(&mut actor, agent::Status::Idle);
+        actor.clock = Box::new(FakeClock(actor.clock.now() + timers::IDLE_RECHECK));
+        actor.timers();
+        assert!(actor.scheduled.all().is_empty());
+        while receiver.try_recv().is_ok() {}
+        // Rate limit: AGENT_TIMERS_PER_HOUR sets, then refused for an hour.
+        let claude = agent(&mut actor, agent::Provider::Claude);
+        for _ in 0..AGENT_TIMERS_PER_HOUR {
+            assert!(call(&mut actor, &claude, set(60)).error.is_none());
+            let id = actor.scheduled.all().last().unwrap().id;
+            actor.scheduled.cancel(id);
+        }
+        assert!(
+            call(&mut actor, &claude, set(60))
+                .error
+                .unwrap()
+                .contains("timers an hour")
+        );
+        actor.clock = Box::new(FakeClock(actor.clock.now() + Duration::from_secs(3601)));
+        assert!(call(&mut actor, &claude, set(60)).error.is_none());
+    }
+
+    /// Timers type into a real PTY and press Return separately; refuse what
+    /// would misbehave; agents only ever reach their own timers.
+    #[test]
+    fn timers_type_into_sessions_and_agents_only_touch_their_own() {
+        let folder = std::env::temp_dir().join(format!("tervy-timers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (sender, messages) = mpsc::channel();
+        let (events, receiver) = async_channel::unbounded();
+        let mut actor = Actor::new(folder.join("config.toml"), None, sender, events);
+        actor.store = Some(Store::open(&folder.join("state.db")).unwrap());
+        actor.config = config::parse(
+            &format!(
+                "[[projects]]\nid='p'\nname='Shop'\npath={:?}\n[[projects.processes]]\nid='echo'\nname='Echo'\ncommand='cat'\nstop_timeout_secs=1\n",
+                folder.to_string_lossy()
+            ),
+            &folder,
+        )
+        .unwrap();
+        actor.sync_processes();
+        let echo = actor
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.info.process.as_deref() == Some("echo"))
+            .map(|(id, _)| *id)
+            .unwrap();
+        actor.command(Command::Start(echo));
+        let pump = |actor: &mut Actor, done: &dyn Fn(&mut Actor) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done(actor) {
+                if std::time::Instant::now() >= deadline {
+                    let handle = actor
+                        .entries
+                        .values()
+                        .find_map(|e| e.session.as_ref().map(|s| s.handle.clone()));
+                    let text = handle.map(|h| {
+                        tervy_term::text::tail(&h.term.lock(), 50, 1 << 16, None)
+                            .lines
+                            .join("|")
+                    });
+                    panic!(
+                        "timed out; timers={:?} output={text:?} status={:?}",
+                        actor.scheduled.all().len(),
+                        actor
+                            .entries
+                            .values()
+                            .map(|e| e.info.status.clone())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                if let Ok(message) = messages.recv_timeout(Duration::from_millis(20)) {
+                    actor.message(message);
+                }
+                actor.timers();
+            }
+        };
+        let output = |actor: &mut Actor| {
+            let handle = actor.entries[&echo]
+                .session
+                .as_ref()
+                .map(|s| s.handle.clone());
+            handle.map_or_else(String::new, |handle| {
+                tervy_term::text::tail(&handle.term.lock(), 50, 1 << 16, None)
+                    .lines
+                    .join("\n")
+            })
+        };
+        pump(&mut actor, &|actor| actor.entries[&echo].session.is_some());
+        let set = |actor: &mut Actor, message: &str, when_idle| {
+            actor.command(Command::SetTimer {
+                session: echo,
+                request: timers::Request {
+                    message: message.into(),
+                    delay_minutes: 0,
+                    when_idle,
+                    every_minutes: None,
+                },
+            });
+        };
+        set(&mut actor, "hello timer", false);
+        // cat echoes the line back only once Return arrives.
+        pump(&mut actor, &|actor| {
+            output(actor)
+                .lines()
+                .filter(|line| line.trim() == "hello timer")
+                .count()
+                == 2
+        });
+        set(&mut actor, "line one\nline two", false);
+        set(&mut actor, "idle please", true);
+        pump(&mut actor, &|actor| actor.scheduled.all().is_empty());
+        let notices: Vec<String> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter_map(|event| match event {
+                CoreEvent::Notice(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n == "Timer sent to Echo: “hello timer”"),
+            "{notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("would run each line")),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("needs a Claude or Codex agent")),
+            "{notices:?}"
+        );
+        assert!(
+            !output(&mut actor).contains("line one"),
+            "multi-line never typed"
+        );
+        // Stop cat while the real clock still drives its stop deadlines.
+        actor.command(Command::Stop(echo));
+        pump(&mut actor, &|actor| actor.entries[&echo].session.is_none());
+        // Agents: their own session only, and the user hears about it.
+        let agent = |actor: &mut Actor, name: &str| {
+            let record = agent::Record {
+                id: uuid::Uuid::new_v4().to_string(),
+                project: "p".into(),
+                name: name.into(),
+                cwd: folder.clone(),
+                role: agent::Role::Primary,
+                launch_args: vec![],
+                provider: agent::Provider::Claude,
+                session_id: None,
+                parent: None,
+                snapshot_at: None,
+            };
+            let id = actor.agent_entry(record.clone(), agent::Request::New);
+            let entry = actor.entries.get_mut(&id).unwrap();
+            entry.info.launch = LaunchId(9);
+            entry.info.status = SessionStatus::Running;
+            entry.exited = false;
+            (record.id, entry.agent.as_ref().unwrap().token.clone(), id)
+        };
+        let alice = agent(&mut actor, "Alice");
+        let bob = agent(&mut actor, "Bob");
+        let call = |actor: &mut Actor, who: &(String, String, SessionId), operation| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            actor.mcp_request(mcp::Request {
+                envelope: mcp::Envelope {
+                    agent_id: who.0.clone(),
+                    launch: 9,
+                    token: who.1.clone(),
+                    operation,
+                },
+                reply,
+            });
+            receive.try_recv().unwrap()
+        };
+        let set_by_agent = mcp::Operation::SetTimer {
+            request: timers::Request {
+                message: "check the build".into(),
+                delay_minutes: 30,
+                when_idle: true,
+                every_minutes: None,
+            },
+        };
+        let timer = call(&mut actor, &alice, set_by_agent).result.unwrap();
+        assert_eq!(timer["when"], "in 30 min, when idle");
+        assert_eq!(timer["set_by"], "Alice");
+        assert!(
+            std::iter::from_fn(|| receiver.try_recv().ok()).any(|event| matches!(
+                event,
+                CoreEvent::Notice(text) if text.starts_with("Alice set a timer on itself")
+            ))
+        );
+        let id = timer["id"].as_u64().unwrap();
+        assert_eq!(
+            call(&mut actor, &bob, mcp::Operation::ListTimers)
+                .result
+                .unwrap(),
+            serde_json::json!([])
+        );
+        assert!(
+            call(&mut actor, &bob, mcp::Operation::CancelTimer { id })
+                .error
+                .unwrap()
+                .contains("No timer")
+        );
+        assert_eq!(actor.scheduled.all().len(), 1);
+        assert_eq!(actor.scheduled.all()[0].session, alice.2);
+        // Due, idle, but the agent has no running PTY here: dropped with a notice.
+        actor
+            .entries
+            .get_mut(&alice.2)
+            .unwrap()
+            .agent
+            .as_mut()
+            .unwrap()
+            .info
+            .status = agent::Status::Idle;
+        actor.clock = Box::new(FakeClock(actor.clock.now() + Duration::from_secs(31 * 60)));
+        actor.timers();
+        assert!(actor.scheduled.all().is_empty());
+        assert!(
+            std::iter::from_fn(|| receiver.try_recv().ok()).any(|event| matches!(
+                event,
+                CoreEvent::Notice(text) if text.contains("not running")
+            ))
+        );
+        assert!(
+            call(&mut actor, &alice, mcp::Operation::CancelTimer { id })
+                .error
+                .is_some()
         );
         drop(actor);
         let _ = std::fs::remove_dir_all(folder);

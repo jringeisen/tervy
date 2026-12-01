@@ -200,16 +200,7 @@ impl Workspace {
         let Some(template) = self.templates.iter().find(|t| t.id == id).cloned() else {
             return;
         };
-        // The pane that had focus when the palette opened, else the side
-        // pane you last opened, else the active tab; never a hidden one.
-        let visible = self.visible_ids();
-        let Some(target) = self
-            .palette_target
-            .take()
-            .or(self.side_focus)
-            .or_else(|| self.active())
-            .filter(|id| visible.contains(id))
-        else {
+        let Some(target) = self.palette_session() else {
             self.error = Some("Open a terminal or agent to insert a template into".into());
             cx.notify();
             return;

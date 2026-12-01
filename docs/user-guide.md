@@ -75,6 +75,9 @@ in comments. Agents can list, create, update and comment on todos through
 The **Templates** section keeps reusable prompts with `{{placeholders}}`. Press
 **Cmd-P → Insert Template** to fill one in and type it into the open terminal or
 agent without sending it. See [Prompt templates](templates.md).
+Press **Cmd-P → Set Timer…** to have Tervy type a message into the open terminal
+or agent later, once or repeatedly, optionally waiting until the agent is idle.
+Agents can set timers on themselves. See [Timers](timers.md).
 Before launching or resuming a primary agent, edit its arguments in the launch
 dialog. For example, enter `--approve-for-me` for Codex. Quoted values with spaces
 are supported. Arguments are saved with each session, and new sessions prefill
