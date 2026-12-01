@@ -1663,7 +1663,6 @@ impl Workspace {
                     div()
                         .size(px(20.))
                         .rounded_md()
-                        .bg(colors.section_icon_bg)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1673,9 +1672,9 @@ impl Workspace {
                                 .text_color(colors.muted),
                         ),
                 )
-                .child(div().flex_1().text_sm().font_semibold().child("Terminals"))
+                .child(section_label("Terminals", colors.muted))
                 .child(
-                    sidebar_actions(self.sidebar_focus.contains_focused(window, cx)).child(
+                    section_actions(self.sidebar_focus.contains_focused(window, cx)).child(
                         Button::new(SharedString::from(format!("add-terminal-{project}")))
                             .icon(IconName::Plus)
                             .small()
@@ -1710,7 +1709,6 @@ impl Workspace {
                     .id(("terminal-row", id.0))
                     .group("sidebar-actions")
                     .relative()
-                    .child(self.sidebar_indicator(SidebarRow::Session(id), window, cx))
                     .ml(px(42.))
                     .border_l_1()
                     .border_color(colors.border)
@@ -1796,7 +1794,10 @@ impl Workspace {
                                     this.close_tab(id, window, cx)
                                 })),
                         ),
-                    ),
+                    )
+                    // Paint the focus ring last so the hover controls'
+                    // backdrop cannot cover it.
+                    .child(self.sidebar_indicator(SidebarRow::Session(id), window, cx)),
             );
         }
         if !self.tabs.values().any(|tab| {
@@ -1836,7 +1837,6 @@ impl Workspace {
                     div()
                         .size(px(20.))
                         .rounded_md()
-                        .bg(colors.section_icon_bg)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1847,9 +1847,9 @@ impl Workspace {
                                 .text_color(colors.muted),
                         ),
                 )
-                .child(div().flex_1().text_sm().font_semibold().child("Agents"))
+                .child(section_label("Agents", colors.muted))
                 .child(
-                    sidebar_actions(self.sidebar_focus.contains_focused(window, cx)).child(
+                    section_actions(self.sidebar_focus.contains_focused(window, cx)).child(
                         Button::new(SharedString::from(format!("add-agent-{project}")))
                             .icon(IconName::Plus)
                             .small()
@@ -1953,6 +1953,21 @@ impl Workspace {
                     agent::Status::Exited => "Exited",
                 }
             };
+            // The row shows a short word; the tooltip keeps the full status.
+            let short_status = match status {
+                "Launching" => "starting",
+                "Needs approval" => "approval",
+                "Turn failed" => "failed",
+                "Active (inferred)" => "active",
+                other => other,
+            }
+            .to_lowercase();
+            let attention = matches!(
+                agent.status,
+                agent::Status::NeedsApproval | agent::Status::Attention
+            ) && running;
+            let turn_failed = matches!(agent.status, agent::Status::TurnFailed) && running;
+            let menu_workspace = cx.weak_entity();
             let full_name = format!(
                 "{} · {} · {status}",
                 tab.info.name,
@@ -1969,7 +1984,6 @@ impl Workspace {
                     .id(("agent-row", id.0))
                     .group("sidebar-actions")
                     .relative()
-                    .child(self.sidebar_indicator(SidebarRow::Session(id), window, cx))
                     .ml(px(42.))
                     .border_l_1()
                     .border_color(colors.border)
@@ -2034,23 +2048,51 @@ impl Workspace {
                             .flex_shrink_0()
                             .text_xs()
                             .font_family("IBM Plex Mono")
-                            .text_color(colors.muted)
-                            .child(status.to_lowercase()),
+                            .text_color(if turn_failed {
+                                theme.danger
+                            } else if attention {
+                                theme.warning
+                            } else {
+                                colors.muted
+                            })
+                            .child(short_status),
                     )
+                    // Overlay the row instead of reserving space, so hidden
+                    // controls never shorten the agent's name.
                     .child(
                         sidebar_actions(
                             self.sidebar_focus.contains_focused(window, cx)
                                 && self.sidebar_cursor == Some(SidebarRow::Session(id)),
                         )
+                        .absolute()
+                        .right(px(28.))
+                        .top_0()
+                        .bottom_0()
+                        .px_1()
+                        .bg(
+                            if self.active() == Some(id) || self.side_focus == Some(id) {
+                                selected_bg
+                            } else {
+                                hover_bg
+                            },
+                        )
                         .child(
-                            session_action(("remove-agent", id.0), "Remove agent")
-                                .icon(
-                                    gpui_kit::component::Icon::default()
-                                        .data(include_bytes!("../../../assets/icons/trash.svg")),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_remove(RemovalTarget::Session(id), window, cx);
-                                })),
+                            session_action(("agent-options", id.0), "Agent options")
+                                .icon(IconName::Ellipsis)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let workspace = menu_workspace.clone();
+                                    menu.item(PopupMenuItem::new("Remove agent").on_click(
+                                        move |_, window, cx| {
+                                            let _ = workspace.update(cx, |this, cx| {
+                                                this.confirm_remove(
+                                                    RemovalTarget::Session(id),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ))
+                                }),
                         ),
                     )
                     .child(
@@ -2092,7 +2134,10 @@ impl Workspace {
                                 }
                             },
                         )),
-                    ),
+                    )
+                    // Paint the focus ring last so the hover controls'
+                    // backdrop cannot cover it.
+                    .child(self.sidebar_indicator(SidebarRow::Session(id), window, cx)),
             );
         }
         if !self
@@ -3226,7 +3271,6 @@ struct SidebarColors {
     border: Hsla,
     foreground: Hsla,
     muted: Hsla,
-    section_icon_bg: Hsla,
     brand_bg: Hsla,
     brand_foreground: Hsla,
     badge_bg: Hsla,
@@ -3243,7 +3287,6 @@ impl SidebarColors {
                 border: rgb(0x2c323c).into(),
                 foreground: rgb(0xe4e7ec).into(),
                 muted: rgb(0xa3aab7).into(),
-                section_icon_bg: rgb(0x2c323c).into(),
                 brand_bg: rgb(0x29364c).into(),
                 brand_foreground: rgb(0x82a8f5).into(),
                 badge_bg: rgb(0x252a33).into(),
@@ -3257,13 +3300,31 @@ impl SidebarColors {
                 border: theme.sidebar_border,
                 foreground: theme.sidebar_foreground,
                 muted: theme.muted_foreground,
-                section_icon_bg: theme.accent,
                 brand_bg: theme.sidebar_accent,
                 brand_foreground: theme.primary,
                 badge_bg: theme.accent,
             }
         }
     }
+}
+
+/// Section header controls stay faintly visible so they can be found without
+/// hovering, and brighten with the header's hover group or keyboard focus.
+fn section_actions(keyboard_focused: bool) -> Div {
+    h_flex()
+        .opacity(0.45)
+        .group_hover("sidebar-actions", |style| style.opacity(1.))
+        .when(keyboard_focused, |actions| actions.opacity(1.))
+}
+
+/// A quiet uppercase heading, matching the Library heading's style.
+fn section_label(label: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_1()
+        .text_size(px(11.))
+        .font_semibold()
+        .text_color(color)
+        .child(label.to_uppercase())
 }
 
 /// Reveal controls with the row's hover group or keyboard focus.
@@ -3748,7 +3809,6 @@ impl Render for Workspace {
                                 div()
                                     .size(px(20.))
                                     .rounded_md()
-                                    .bg(colors.section_icon_bg)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -3761,9 +3821,9 @@ impl Render for Workspace {
                                             .text_color(colors.muted),
                                     ),
                             )
-                            .child(div().flex_1().text_sm().font_semibold().child("Processes"))
+                            .child(section_label("Processes", sidebar_muted))
                             .child(
-                                sidebar_actions(self.sidebar_focus.contains_focused(window, cx))
+                                section_actions(self.sidebar_focus.contains_focused(window, cx))
                                     .child(
                                         session_action(
                                             SharedString::from(format!(
@@ -3846,6 +3906,15 @@ impl Render for Workspace {
                                 SessionStatus::Stopping => "Stopping".into(),
                                 SessionStatus::Exited { .. } => "Exited".into(),
                             };
+                            let process_note = match tab.info.status {
+                                SessionStatus::Failed(_) => Some(("failed", theme.danger)),
+                                SessionStatus::Starting => Some(("starting", sidebar_muted)),
+                                SessionStatus::Stopping => Some(("stopping", sidebar_muted)),
+                                SessionStatus::Running if tab.info.config_changed => {
+                                    Some(("restart", theme.warning))
+                                }
+                                _ => None,
+                            };
                             let full_name = tab.info.name.clone();
                             let detail = if tab.info.config_changed {
                                 format!("{status} · config changed — restart to apply")
@@ -3854,98 +3923,106 @@ impl Render for Workspace {
                             };
                             let menu_workspace = cx.weak_entity();
                             process_rows = process_rows.child(
-                            v_flex()
-                                .id(("process-row", id.0))
-                                .group("sidebar-actions")
-                                .relative()
-                                .child(self.sidebar_indicator(SidebarRow::Session(id), window, cx))
-                                .flex_shrink_0()
-                                .ml_2()
-                                .px_2()
-                                .h(px(30.))
-                                .rounded_md()
-                                .min_w_0()
-                                .when(self.active() == Some(id), |row| row.bg(active_bg))
-                                .hover(|style| {
-                                    style.bg(if self.active() == Some(id) {
-                                        active_bg
-                                    } else {
-                                        sidebar_hover
+                                h_flex()
+                                    .id(("process-row", id.0))
+                                    .group("sidebar-actions")
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .ml_2()
+                                    .px_2()
+                                    .h(px(30.))
+                                    .rounded_md()
+                                    .min_w_0()
+                                    .when(self.active() == Some(id), |row| row.bg(active_bg))
+                                    .hover(|style| {
+                                        style.bg(if self.active() == Some(id) {
+                                            active_bg
+                                        } else {
+                                            sidebar_hover
+                                        })
                                     })
-                                })
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .h_full()
-                                                .flex()
-                                                .items_center()
-                                                .child(status_indicator(&tab.info, theme))
-                                                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .mr_1()
+                                            .child(status_indicator(&tab.info, theme))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
                                                     this.click_sidebar_row(
                                                         SidebarRow::Session(id),
                                                         window,
                                                         cx,
                                                     )
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("process", id.0))
-                                                .small()
-                                                .ghost()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px_0()
-                                                .accessibility_label(format!(
-                                                    "{full_name} · {detail}"
-                                                ))
-                                                .tooltip(format!("{full_name} · {detail}"))
-                                                .child(
-                                                    h_flex()
-                                                        .w_full()
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(("process", id.0))
+                                            .small()
+                                            .ghost()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px_0()
+                                            .accessibility_label(format!("{full_name} · {detail}"))
+                                            .tooltip(format!("{full_name} · {detail}"))
+                                            .child(
+                                                h_flex().w_full().min_w_0().child(
+                                                    div()
                                                         .min_w_0()
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .when(failed, |label| {
-                                                                    label.text_color(theme.danger)
-                                                                })
-                                                                .when(!running && !failed, |label| label.text_color(sidebar_muted))
-                                                                .child(tab.info.name.clone()),
-                                                        ),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.click_sidebar_row(
-                                                            SidebarRow::Session(id),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            sidebar_actions(
-                                                self.sidebar_focus.contains_focused(window, cx)
-                                                    && self.sidebar_cursor
-                                                        == Some(SidebarRow::Session(id)),
+                                                        .truncate()
+                                                        .when(failed, |label| {
+                                                            label.text_color(theme.danger)
+                                                        })
+                                                        .when(!running && !failed, |label| {
+                                                            label.text_color(sidebar_muted)
+                                                        })
+                                                        .child(tab.info.name.clone()),
+                                                ),
                                             )
-                                            .absolute()
-                                            .right(px(28.))
-                                            .top_0()
-                                            .bottom_0()
-                                            .px_1()
-                                            .gap_1()
-                                            .bg(if self.active() == Some(id) {
-                                                active_bg
-                                            } else {
-                                                sidebar_hover
-                                            })
-                                            .when(running, |actions| actions.child(
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.click_sidebar_row(
+                                                    SidebarRow::Session(id),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    // Surface states that need action without hovering;
+                                    // the tooltip keeps the full reason.
+                                    .when_some(process_note, |row, (note, color)| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_family("IBM Plex Mono")
+                                                .text_color(color)
+                                                .child(note),
+                                        )
+                                    })
+                                    .child(
+                                        sidebar_actions(
+                                            self.sidebar_focus.contains_focused(window, cx)
+                                                && self.sidebar_cursor
+                                                    == Some(SidebarRow::Session(id)),
+                                        )
+                                        .absolute()
+                                        .right(px(28.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .px_1()
+                                        .gap_1()
+                                        .bg(if self.active() == Some(id) {
+                                            active_bg
+                                        } else {
+                                            sidebar_hover
+                                        })
+                                        .when(running, |actions| {
+                                            actions.child(
                                                 session_action(
                                                     ("process-restart", id.0),
                                                     "Restart process",
@@ -3954,47 +4031,87 @@ impl Render for Workspace {
                                                 .on_click(cx.listener(move |this, _, _, _| {
                                                     this.core.send(CoreCommand::Restart(id))
                                                 })),
-                                            ))
-                                            .child(
-                                                session_action(("process-options", id.0), "Process options")
-                                                    .icon(IconName::Ellipsis)
-                                                    .dropdown_menu(move |menu, _, _| {
-                                                        let edit_workspace = menu_workspace.clone();
-                                                        let remove_workspace = menu_workspace.clone();
-                                                        menu.item(PopupMenuItem::new("Edit process").on_click(move |_, window, cx| {
-                                                            let _ = edit_workspace.update(cx, |this, cx| this.show_edit_process_form(id, window, cx));
-                                                        }))
-                                                        .item(PopupMenuItem::new("Remove process").on_click(move |_, window, cx| {
-                                                            let _ = remove_workspace.update(cx, |this, cx| this.confirm_remove(RemovalTarget::Session(id), window, cx));
-                                                        }))
-                                                    }),
-                                            ),
-                                        )
-                                        .child(
-                                                session_action(
-                                                    ("process-toggle", id.0),
-                                                    if running {
-                                                        "Stop process"
-                                                    } else {
-                                                        "Start process"
-                                                    },
-                                                )
-                                                .icon(if running {
-                                                    IconName::Square
-                                                } else {
-                                                    IconName::Play
-                                                })
-                                                .accessibility_label(format!("{} {}", if running { "Stop" } else { "Start" }, tab.info.name))
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    this.core.send(if running {
-                                                        CoreCommand::Stop(id)
-                                                    } else {
-                                                        CoreCommand::Start(id)
-                                                    })
-                                                })),
                                             )
-                                ),
-                        );
+                                        })
+                                        .child(
+                                            session_action(
+                                                ("process-options", id.0),
+                                                "Process options",
+                                            )
+                                            .icon(IconName::Ellipsis)
+                                            .dropdown_menu(move |menu, _, _| {
+                                                let edit_workspace = menu_workspace.clone();
+                                                let remove_workspace = menu_workspace.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new("Edit process").on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = edit_workspace.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.show_edit_process_form(
+                                                                        id, window, cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                        },
+                                                    ),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new("Remove process").on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = remove_workspace.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.confirm_remove(
+                                                                        RemovalTarget::Session(id),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                        },
+                                                    ),
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        session_action(
+                                            ("process-toggle", id.0),
+                                            if running {
+                                                "Stop process"
+                                            } else {
+                                                "Start process"
+                                            },
+                                        )
+                                        .icon(if running {
+                                            IconName::Square
+                                        } else {
+                                            IconName::Play
+                                        })
+                                        .accessibility_label(format!(
+                                            "{} {}",
+                                            if running { "Stop" } else { "Start" },
+                                            tab.info.name
+                                        ))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
+                                                this.core.send(if running {
+                                                    CoreCommand::Stop(id)
+                                                } else {
+                                                    CoreCommand::Start(id)
+                                                })
+                                            }),
+                                        ),
+                                    )
+                                    // Paint the focus ring last so the hover
+                                    // controls' backdrop cannot cover it.
+                                    .child(self.sidebar_indicator(
+                                        SidebarRow::Session(id),
+                                        window,
+                                        cx,
+                                    )),
+                            );
                             continue;
                         }
                     }
@@ -4095,7 +4212,7 @@ impl Render for Workspace {
                             .font_semibold()
                             .text_color(sidebar_muted)
                             .aria_label("Library")
-                            .child("L I B R A R Y"),
+                            .child("LIBRARY"),
                     )
                     .child(
                         session_action("new-skill-sidebar", "New skill")
