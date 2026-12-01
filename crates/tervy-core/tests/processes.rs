@@ -239,7 +239,9 @@ else:
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // A hang guard: includes a 3s orphan-kill delay, and the suite runs
+    // supervisors in parallel.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !folder.join("crash-ready").exists() {
         assert!(Instant::now() < deadline);
         assert!(child.try_wait().unwrap().is_none());

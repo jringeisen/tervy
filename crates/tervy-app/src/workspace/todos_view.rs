@@ -19,6 +19,7 @@ impl Workspace {
 
     pub(super) fn open_todos(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.todos_open = true;
+        self.templates_open = false;
         self.notes_open = false;
         self.skills_open = false;
         self.meetings_open = false;

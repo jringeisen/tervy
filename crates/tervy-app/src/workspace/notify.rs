@@ -11,6 +11,7 @@ impl Workspace {
             || self.skills_open
             || self.meetings_open
             || self.todos_open
+            || self.templates_open
         {
             return false;
         }

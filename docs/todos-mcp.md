@@ -48,5 +48,5 @@ without doing the same thing twice.
   and `read_todo`. Agents cannot delete todos.
 
 Todos are stored in `state.db` and included in offline backups. Tervy builds
-with todos upgrade `state.db`; an older Tervy then refuses to open it, as with
+with todos upgrade `state.db` (schema 7, or 8 with templates); an older Tervy then refuses to open it, as with
 earlier upgrades, so keep a backup if you may go back to an older build.

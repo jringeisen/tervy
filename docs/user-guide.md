@@ -72,6 +72,9 @@ The **Todos** section keeps a task list per project, shared with that project's
 agents: add todos, set their status, mark what each waits on, and discuss them
 in comments. Agents can list, create, update and comment on todos through
 `tervy_local` MCP, but not delete them. See [Todos and MCP](todos-mcp.md).
+The **Templates** section keeps reusable prompts with `{{placeholders}}`. Press
+**Cmd-P → Insert Template** to fill one in and type it into the open terminal or
+agent without sending it. See [Prompt templates](templates.md).
 Before launching or resuming a primary agent, edit its arguments in the launch
 dialog. For example, enter `--approve-for-me` for Codex. Quoted values with spaces
 are supported. Arguments are saved with each session, and new sessions prefill

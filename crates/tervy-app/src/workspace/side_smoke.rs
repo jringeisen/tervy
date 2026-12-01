@@ -109,7 +109,18 @@ impl Workspace {
                         this.question_parent = None;
                         this.choose_tab(side, window, cx);
                         assert_eq!(this.visible_ids(), vec![parent, side]);
-                        eprintln!("tervy-side-smoke PASS split_px={:.1}/{:.1} parent_after_close_px={:.1} primary_retained=true history_reopened=true question_input=true", f32::from(left.size.width), f32::from(right.size.width), f32::from(width));
+                        // Insert Template targets the pane you were typing in,
+                        // whichever pane was opened last.
+                        for target in [parent, side, parent] {
+                            let focus = this.tabs[&target].view.read(cx).focus.clone();
+                            focus.focus(window, cx);
+                            this.show_palette(&Palette, window, cx);
+                            assert_eq!(this.palette_target, Some(target), "palette target follows focus");
+                            this.palette_open = false;
+                            this.palette_target = None;
+                        }
+                        this.restore_focus(window, cx);
+                        eprintln!("tervy-side-smoke PASS split_px={:.1}/{:.1} parent_after_close_px={:.1} primary_retained=true history_reopened=true question_input=true palette_target_follows_focus=true", f32::from(left.size.width), f32::from(right.size.width), f32::from(width));
                         this.keyboard_smoke(false, window, cx);
                     });
                 });

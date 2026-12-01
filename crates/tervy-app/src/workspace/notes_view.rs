@@ -53,6 +53,7 @@ impl Workspace {
         self.skills_open = false;
         self.meetings_open = false;
         self.todos_open = false;
+        self.templates_open = false;
         self.palette_open = false;
         self.save_layout();
         self.refresh_notes(cx);
@@ -110,6 +111,7 @@ impl Workspace {
             self.skills_open = false;
             self.meetings_open = false;
             self.todos_open = false;
+            self.templates_open = false;
             self.notes_expanded = true;
             self.update_visibility(window, cx);
             cx.notify();
@@ -125,6 +127,7 @@ impl Workspace {
         self.skills_open = false;
         self.meetings_open = false;
         self.todos_open = false;
+        self.templates_open = false;
         self.notes_expanded = true;
         self.note_selected = Some(id.clone());
         self.note_loaded = None;
@@ -154,6 +157,7 @@ impl Workspace {
         self.skills_open = false;
         self.meetings_open = false;
         self.todos_open = false;
+        self.templates_open = false;
         self.notes_expanded = true;
         self.note_selected = None;
         self.note_loaded = None;

@@ -115,6 +115,7 @@ impl Workspace {
         self.meetings_expanded = true;
         self.notes_open = false;
         self.todos_open = false;
+        self.templates_open = false;
         self.skills_open = false;
         self.palette_open = false;
         self.save_layout();

@@ -36,7 +36,7 @@ impl Store {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|e| e.to_string())?;
-        if version > 7 {
+        if version > 8 {
             return Err("state.db was created by a newer Tervy; refusing to change it".into());
         }
         if version == 0 {
@@ -77,6 +77,10 @@ impl Store {
         if version < 7 {
             // blocked_by is a JSON array of todo IDs in the same project.
             connection.execute_batch("BEGIN IMMEDIATE; CREATE TABLE todos (id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, blocked_by TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX todos_project ON todos(project, updated_at DESC); CREATE TABLE todo_comments (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX todo_comments_todo ON todo_comments(todo_id, created_at); PRAGMA user_version=7; COMMIT;").map_err(|e| e.to_string())?;
+        }
+        if version < 8 {
+            // project NULL: a template for every project.
+            connection.execute_batch("BEGIN IMMEDIATE; CREATE TABLE templates (id TEXT PRIMARY KEY, project TEXT, name TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL); PRAGMA user_version=8; COMMIT;").map_err(|e| e.to_string())?;
         }
         Ok(Self { connection })
     }
@@ -503,6 +507,73 @@ impl Store {
         }
         transaction.commit().map_err(|e| e.to_string())
     }
+    /// Every template, global ones first, then by name.
+    pub fn list_templates(&self) -> Result<Vec<crate::templates::Template>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id,project,name,body,revision,updated_at FROM templates ORDER BY project IS NOT NULL, project, lower(name), id")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(crate::templates::Template {
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    name: row.get(2)?,
+                    body: row.get(3)?,
+                    revision: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+    pub fn read_template(&self, id: &str) -> Result<Option<crate::templates::Template>, String> {
+        Ok(self.list_templates()?.into_iter().find(|t| t.id == id))
+    }
+    pub fn write_template(
+        &self,
+        write: &crate::templates::Write,
+    ) -> Result<crate::templates::Template, String> {
+        write.validate()?;
+        let now = unix_now()?;
+        let project = write.project.as_deref().filter(|p| !p.is_empty());
+        let id = if let Some(id) = &write.id {
+            let affected = self.connection.execute("UPDATE templates SET project=?1,name=?2,body=?3,revision=revision+1,updated_at=?4 WHERE id=?5 AND revision=?6", params![project, write.name.trim(), write.body, now, id, write.expected_revision]).map_err(|e| e.to_string())?;
+            if affected == 0 {
+                return Err("Template changed or was deleted; reload before saving".into());
+            }
+            id.clone()
+        } else {
+            let count: i64 = self
+                .connection
+                .query_row("SELECT COUNT(*) FROM templates", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            if count as usize >= crate::templates::MAX_TEMPLATES {
+                return Err(format!(
+                    "Tervy keeps at most {} templates",
+                    crate::templates::MAX_TEMPLATES
+                ));
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            self.connection.execute("INSERT INTO templates(id,project,name,body,revision,updated_at) VALUES (?1,?2,?3,?4,1,?5)", params![id, project, write.name.trim(), write.body, now]).map_err(|e| e.to_string())?;
+            id
+        };
+        self.read_template(&id)?
+            .ok_or("Saved template could not be read".into())
+    }
+    pub fn delete_template(&self, id: &str, revision: i64) -> Result<(), String> {
+        let affected = self
+            .connection
+            .execute(
+                "DELETE FROM templates WHERE id=?1 AND revision=?2",
+                params![id, revision],
+            )
+            .map_err(|e| e.to_string())?;
+        if affected == 0 {
+            return Err("Template changed or was deleted; reload before deleting".into());
+        }
+        Ok(())
+    }
     pub fn save_agent(&self, record: &crate::agent::Record) -> Result<(), String> {
         let json = serde_json::to_string(record).map_err(|e| e.to_string())?;
         self.connection.execute("INSERT INTO agents(id,record) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET record=excluded.record",params![record.id,json]).map_err(|e|e.to_string())?;
@@ -691,6 +762,54 @@ mod tests {
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
     #[test]
+    fn templates_persist_scope_and_reject_stale_edits() {
+        use crate::templates::Write;
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let global = store
+            .write_template(&Write {
+                name: "Review".into(),
+                body: "Review {{file}}".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let local = store
+            .write_template(&Write {
+                project: Some("p".into()),
+                name: "Deploy".into(),
+                body: "Deploy {{env}}".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(global.project, None);
+        let listed = store.list_templates().unwrap();
+        assert_eq!(listed[0].id, global.id, "global first");
+        assert_eq!(listed[1].project.as_deref(), Some("p"));
+        let moved = store
+            .write_template(&Write {
+                id: Some(local.id.clone()),
+                project: None,
+                name: "Deploy".into(),
+                body: "Deploy {{env}} now".into(),
+                expected_revision: Some(1),
+            })
+            .unwrap();
+        assert_eq!((moved.revision, moved.project.as_deref()), (2, None));
+        assert!(
+            store
+                .write_template(&Write {
+                    id: Some(local.id.clone()),
+                    name: "Late".into(),
+                    body: "x".into(),
+                    expected_revision: Some(1),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(store.delete_template(&local.id, 1).is_err());
+        store.delete_template(&local.id, 2).unwrap();
+        assert!(store.read_template(&local.id).unwrap().is_none());
+    }
+    #[test]
     fn todos_are_per_project_revisioned_and_track_blockers() {
         use crate::todos::{Status, Write};
         let store = Store::open(Path::new(":memory:")).unwrap();
@@ -698,7 +817,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let create = |title: &str| Write {
             title: Some(title.into()),
             ..Default::default()
@@ -884,7 +1003,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let current = ProcessIdentity::read(std::process::id() as i32).unwrap();
         // A stale record points at this live test process, but carries a
         // different birth time. Recovery must never offer it as an orphan.
@@ -904,7 +1023,7 @@ mod tests {
         assert_eq!(count, 0);
         store
             .connection
-            .pragma_update(None, "user_version", 8)
+            .pragma_update(None, "user_version", 9)
             .unwrap();
         drop(store);
         assert!(Store::open(&path).err().unwrap().contains("newer Tervy"));

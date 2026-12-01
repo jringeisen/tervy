@@ -8,6 +8,7 @@ pub(super) enum SidebarRow {
     Skill(String),
     Notes,
     Todos,
+    Templates,
     Meetings,
     Note(String),
     Meeting(String),
@@ -145,6 +146,7 @@ impl Workspace {
             );
         }
         rows.push(SidebarRow::Todos);
+        rows.push(SidebarRow::Templates);
         rows.push(SidebarRow::Meetings);
         if self.meetings_expanded {
             rows.extend(
@@ -191,6 +193,11 @@ impl Workspace {
             .or_else(|| {
                 self.todos_open
                     .then_some(SidebarRow::Todos)
+                    .filter(|row| rows.contains(row))
+            })
+            .or_else(|| {
+                self.templates_open
+                    .then_some(SidebarRow::Templates)
                     .filter(|row| rows.contains(row))
             })
             .or_else(|| {
@@ -298,6 +305,7 @@ impl Workspace {
             }
             SidebarRow::Notes => self.open_notes(window, cx),
             SidebarRow::Todos => self.open_todos(window, cx),
+            SidebarRow::Templates => self.open_templates(window, cx),
             SidebarRow::Meetings => {
                 self.open_meetings(window, cx);
                 true
@@ -353,6 +361,9 @@ impl Workspace {
             }
             Some(SidebarRow::Todos) => {
                 self.open_todos(window, cx);
+            }
+            Some(SidebarRow::Templates) => {
+                self.open_templates(window, cx);
             }
             Some(SidebarRow::Meetings) => self.open_meetings(window, cx),
             Some(SidebarRow::Note(id)) => self.select_note(id, window, cx),

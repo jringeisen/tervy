@@ -17,6 +17,8 @@ mod sidebar_smoke;
 mod skills_smoke;
 mod skills_view;
 mod teams_smoke;
+mod templates_smoke;
+mod templates_view;
 mod todos_smoke;
 mod todos_view;
 use crate::terminal_view::TerminalView;
@@ -118,6 +120,7 @@ enum PaletteAction {
     ResizeSidebar(i32),
     ToggleSidebar,
     OpenUrl(String),
+    InsertTemplate(String),
 }
 
 pub struct Workspace {
@@ -137,6 +140,20 @@ pub struct Workspace {
     skills_open: bool,
     meetings_open: bool,
     todos_open: bool,
+    templates_open: bool,
+    templates: Vec<tervy_core::templates::Template>,
+    /// Some(None): a new template; Some(Some(id)): editing that one.
+    template_editing: Option<Option<String>>,
+    /// Scope chosen in the editor; None means all projects.
+    template_scope: Option<String>,
+    template_saving: bool,
+    template_confirm_delete: bool,
+    template_error: Option<String>,
+    template_name_input: Entity<InputState>,
+    template_body_input: Entity<TextareaState>,
+    template_fill: Option<templates_view::TemplateFill>,
+    /// The visible session that had keyboard focus when the palette opened.
+    palette_target: Option<SessionId>,
     /// Project shown in Library → Todos; None follows the active project.
     todo_project: Option<String>,
     /// Project the current `todo_items` were requested for.
@@ -348,7 +365,24 @@ impl Workspace {
         });
         let todo_comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment and press Return"));
+        let template_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Template name"));
+        let template_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 20)
+                .placeholder("Review {{file}} for {{concern}} and list fixes")
+        });
         let todo_subscriptions = vec![
+            cx.subscribe_in(&template_name_input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&template_body_input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&todo_new_input, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.add_todo(cx);
@@ -463,6 +497,10 @@ impl Workspace {
                     this.smoke_modal_focus(window, cx);
                     return;
                 }
+                if this.perf_layout == "templates" {
+                    this.smoke_templates(window, cx);
+                    return;
+                }
                 if this.perf_layout == "todos" {
                     this.smoke_todos(window, cx);
                     return;
@@ -574,6 +612,17 @@ impl Workspace {
             skills_open: false,
             meetings_open: false,
             todos_open: false,
+            templates_open: false,
+            templates: Vec::new(),
+            template_editing: None,
+            template_scope: None,
+            template_saving: false,
+            template_confirm_delete: false,
+            template_error: None,
+            template_name_input,
+            template_body_input,
+            template_fill: None,
+            palette_target: None,
             todo_project: None,
             todo_listed: None,
             todo_items: Vec::new(),
@@ -748,6 +797,9 @@ impl Workspace {
     }
     fn event(&mut self, event: CoreEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            event @ (CoreEvent::TemplatesListed(_)
+            | CoreEvent::TemplateSaved(_)
+            | CoreEvent::TemplateError(_)) => self.template_event(event, window, cx),
             event @ (CoreEvent::TodosListed { .. }
             | CoreEvent::TodoRead { .. }
             | CoreEvent::TodoSaved { .. }
@@ -1175,6 +1227,7 @@ impl Workspace {
                 self.refresh_skills(cx);
                 self.refresh_notes(cx);
                 self.refresh_todos();
+                self.core.send(CoreCommand::ListTemplates);
                 self.core.send(CoreCommand::ListMeetings);
                 if self.active_project.is_none() {
                     self.active_project = self.projects.first().map(|project| project.id.clone());
@@ -2103,7 +2156,12 @@ impl Workspace {
         }
     }
     fn visible_ids(&self) -> Vec<SessionId> {
-        if self.skills_open || self.notes_open || self.meetings_open || self.todos_open {
+        if self.skills_open
+            || self.notes_open
+            || self.meetings_open
+            || self.todos_open
+            || self.templates_open
+        {
             return vec![];
         }
         let mut ids = self.active().into_iter().collect::<Vec<_>>();
@@ -2285,6 +2343,7 @@ impl Workspace {
         self.skills_open = false;
         self.meetings_open = false;
         self.todos_open = false;
+        self.templates_open = false;
         if self.sidebar_focus.contains_focused(window, cx) {
             self.focus.focus(window, cx);
         }
@@ -2363,6 +2422,7 @@ impl Workspace {
         self.skills_open = false;
         self.meetings_open = false;
         self.todos_open = false;
+        self.templates_open = false;
         if self.sidebar_focus.contains_focused(window, cx) {
             self.focus.focus(window, cx);
         }
@@ -2664,6 +2724,15 @@ impl Workspace {
                 .update(cx, |input, cx| input.focus(window, cx));
             return;
         }
+        if self.templates_open {
+            if self.template_editing.is_some() {
+                self.template_name_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            } else {
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
         let focus = self
             .side_focus
             .filter(|id| self.visible_ids().contains(id))
@@ -2674,6 +2743,11 @@ impl Workspace {
         focus.focus(window, cx);
     }
     fn show_palette(&mut self, _: &Palette, window: &mut Window, cx: &mut Context<Self>) {
+        // Before the palette takes focus: which pane were you typing in?
+        self.palette_target = self
+            .visible_ids()
+            .into_iter()
+            .find(|id| self.tabs[id].view.read(cx).focus.is_focused(window));
         self.agent_launch = None;
         self.agent_launch_error = None;
         if self.setup_open {
@@ -2875,6 +2949,11 @@ impl Workspace {
             let label: String = uri.chars().take(120).collect();
             actions.push((format!("Open Link: {label}"), PaletteAction::OpenUrl(uri)));
         }
+        if !self.visible_ids().is_empty() {
+            for (label, id) in self.palette_template_entries() {
+                actions.push((label, PaletteAction::InsertTemplate(id)));
+            }
+        }
         actions.push(("Setup and Prerequisites".into(), PaletteAction::Setup));
         actions.push(("Reload Configuration".into(), PaletteAction::Reload));
         actions.push(("Quit Tervy".into(), PaletteAction::Quit));
@@ -2907,6 +2986,7 @@ impl Workspace {
             PaletteAction::Project(project) => self.open_project(project, window, cx),
             PaletteAction::New => self.new_terminal(&NewTerminal, window, cx),
             PaletteAction::NewNote => self.show_new_note_modal(&NewNote, window, cx),
+            PaletteAction::InsertTemplate(id) => self.insert_template(id, window, cx),
             PaletteAction::TerminalPreset(project, name) => self
                 .core
                 .send(CoreCommand::NewTerminalPreset { project, name }),
@@ -2984,6 +3064,7 @@ impl Workspace {
             && self.question_parent.is_none()
             && self.customization_provider.is_none()
             && self.agent_launch.is_none()
+            && self.template_fill.is_none()
         {
             self.restore_focus(window, cx);
         }
@@ -4372,6 +4453,44 @@ impl Render for Workspace {
         );
         project_list = project_list.child(
             h_flex()
+                .id("templates-library-row")
+                .relative()
+                .min_w_0()
+                .flex_shrink_0()
+                .px_2()
+                .h(px(30.))
+                .rounded_md()
+                .gap_1()
+                .child(self.sidebar_indicator(SidebarRow::Templates, window, cx))
+                .when(self.templates_open, |row| row.bg(active_bg))
+                .hover(|style| {
+                    style.bg(if self.templates_open {
+                        active_bg
+                    } else {
+                        sidebar_hover
+                    })
+                })
+                .child(div().w(px(22.)).flex_shrink_0())
+                .child(
+                    gpui_kit::component::Icon::new(IconName::Copy)
+                        .size(px(15.))
+                        .text_color(sidebar_muted),
+                )
+                .child(
+                    Button::new("templates-library")
+                        .small()
+                        .ghost()
+                        .flex_1()
+                        .min_w_0()
+                        .px_0()
+                        .child(div().w_full().text_left().child("Templates"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.click_sidebar_row(SidebarRow::Templates, window, cx)
+                        })),
+                ),
+        );
+        project_list = project_list.child(
+            h_flex()
                 .id("meetings-library-row")
                 .aria_expanded(self.meetings_expanded)
                 .relative()
@@ -4607,12 +4726,16 @@ impl Render for Workspace {
             .find(|project| Some(&project.id) == self.active_project.as_ref())
             .map(|project| project.name.clone())
             .unwrap_or_else(|| "Workspace".into());
-        let project_name =
-            if self.skills_open || self.notes_open || self.meetings_open || self.todos_open {
-                "Library".to_string()
-            } else {
-                project_name
-            };
+        let project_name = if self.skills_open
+            || self.notes_open
+            || self.meetings_open
+            || self.todos_open
+            || self.templates_open
+        {
+            "Library".to_string()
+        } else {
+            project_name
+        };
         let mut content = v_flex().flex_1().min_w_0().h_full().child(
             h_flex()
                 .px_4()
@@ -4669,6 +4792,8 @@ impl Render for Workspace {
                                             "Meetings"
                                         } else if self.todos_open {
                                             "Todos"
+                                        } else if self.templates_open {
+                                            "Templates"
                                         } else {
                                             "Overview"
                                         }
@@ -4709,7 +4834,8 @@ impl Render for Workspace {
                         && !self.skills_open
                         && !self.notes_open
                         && !self.meetings_open
-                        && !self.todos_open,
+                        && !self.todos_open
+                        && !self.templates_open,
                     |header| {
                         header.child(
                             Button::new("toolbar-new-terminal")
@@ -4732,6 +4858,8 @@ impl Render for Workspace {
             content = content.child(self.meetings_content(cx));
         } else if self.todos_open {
             content = content.child(self.todos_content(window, cx));
+        } else if self.templates_open {
+            content = content.child(self.templates_content(cx));
         } else if let Some(side) = self
             .active()
             .and_then(|id| self.side_panes.get(&id))
@@ -4858,7 +4986,10 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .key_context("Workspace")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.teams_prompt_open {
+                if event.keystroke.key == "escape" && this.template_fill.is_some() {
+                    this.cancel_template_fill(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.teams_prompt_open {
                     this.teams_prompt_open = false;
                     this.restore_focus(window, cx);
                     cx.stop_propagation();
@@ -5021,6 +5152,9 @@ impl Render for Workspace {
         }
         if !self.toasts.is_empty() {
             body = body.child(self.render_toasts(cx));
+        }
+        if let Some(dialog) = self.template_fill_dialog(cx) {
+            body = body.child(dialog);
         }
         if let Some(notice) = &self.customization_notice {
             body = body.child(

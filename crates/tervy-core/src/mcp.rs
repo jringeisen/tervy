@@ -105,6 +105,13 @@ pub enum Operation {
     EditMeeting {
         edit: MeetingEdit,
     },
+    /// Prompt templates visible in the calling agent's project.
+    ListTemplates {
+        query: String,
+    },
+    ReadTemplate {
+        id: String,
+    },
     /// Todos of the calling agent's project.
     ListTodos {
         status: Option<crate::todos::Status>,
@@ -285,6 +292,22 @@ pub fn meeting_summary(meeting: &crate::meetings::Meeting) -> Value {
     })
 }
 
+pub fn template_summary(template: &crate::templates::Template) -> Value {
+    json!({
+        "id": template.id,
+        "name": template.name,
+        "scope": if template.project.is_some() { "project" } else { "all projects" },
+        "placeholders": template.placeholders(),
+        "revision": template.revision,
+    })
+}
+
+pub fn template_detail(template: &crate::templates::Template) -> Value {
+    let mut value = template_summary(template);
+    value["body"] = json!(template.body);
+    value
+}
+
 /// Comment text returned by read_todo, newest kept: with a 16 KiB body this
 /// stays within the same tool-output budget as process output.
 pub const MAX_TODO_COMMENT_BYTES: usize = 24 * 1024;
@@ -379,6 +402,18 @@ fn tools(read_only: bool) -> Vec<Value> {
             &["id"],
         ),
     ];
+    result.push(tool(
+        "list_templates",
+        "List the user's prompt templates available in this project: id, name, scope and {{placeholder}} names. Optional query matches name and text.",
+        json!({"query":{"type":"string"}}),
+        &[],
+    ));
+    result.push(tool(
+        "read_template",
+        "Read a prompt template's text. Placeholders are written {{name}}; fill them yourself when you use it.",
+        json!({"id":{"type":"string"}}),
+        &["id"],
+    ));
     result.push(tool(
         "list_todos",
         "List your Tervy project's todos (shared with the user and other agents), open work first: id, title, status, revision, blocked_by and open_blockers (blockers not done yet). A todo is ready when it is todo or in_progress with no open blockers. Optional status filter and title/body query; pages of up to 100 with total and next_offset.",
@@ -689,6 +724,20 @@ pub fn run_stdio() {
                                 }),
                             }
                         }
+                        "list_templates" => Ok(Operation::ListTemplates {
+                            query: args
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .chars()
+                                .take(200)
+                                .collect(),
+                        }),
+                        "read_template" => args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| Operation::ReadTemplate { id: id.into() })
+                            .ok_or("Missing template ID"),
                         "read_todo" => args
                             .get("id")
                             .and_then(Value::as_str)
@@ -814,6 +863,8 @@ mod tests {
                 "read_note",
                 "list_meetings",
                 "read_meeting",
+                "list_templates",
+                "read_template",
                 "list_todos",
                 "read_todo",
                 "list_processes",
@@ -830,6 +881,8 @@ mod tests {
                 "read_note",
                 "list_meetings",
                 "read_meeting",
+                "list_templates",
+                "read_template",
                 "list_todos",
                 "read_todo",
                 "list_processes",

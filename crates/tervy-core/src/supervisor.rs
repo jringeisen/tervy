@@ -5,7 +5,7 @@ use crate::config::{self, Config};
 use crate::env::ShellEnvironment;
 use crate::{
     agent::{self, AgentProvider},
-    ipc, layout, mcp, meetings, notes, skills, todos,
+    ipc, layout, mcp, meetings, notes, skills, templates, todos,
 };
 use crate::{
     process,
@@ -90,6 +90,13 @@ pub enum Command {
     },
     DeleteMeetingAudio(String),
     DeleteMeeting(String),
+    /// All prompt templates; replies are Template* events.
+    ListTemplates,
+    WriteTemplate(templates::Write),
+    DeleteTemplate {
+        id: String,
+        revision: i64,
+    },
     /// Per-project todos. Every reply is a Todo* event for that project.
     ListTodos {
         project: String,
@@ -301,6 +308,9 @@ pub enum CoreEvent {
         id: String,
     },
     TodoError(String),
+    TemplatesListed(Vec<templates::Template>),
+    TemplateSaved(templates::Template),
+    TemplateError(String),
     /// Approximate physical footprint of the session process tree, in bytes.
     /// Launch identity prevents delayed samples from attaching to a restart.
     MemoryUsage(Vec<(SessionId, LaunchId, Option<u64>)>),
@@ -1181,6 +1191,28 @@ impl Actor {
                 request_id,
                 approved,
             } => self.resolve_skill_delete(request_id, approved),
+            Command::ListTemplates => self.list_templates(),
+            Command::WriteTemplate(write) => {
+                match self
+                    .todo_store()
+                    .and_then(|store| store.write_template(&write))
+                {
+                    Ok(template) => {
+                        self.emit(CoreEvent::TemplateSaved(template));
+                        self.list_templates();
+                    }
+                    Err(error) => self.emit(CoreEvent::TemplateError(error)),
+                }
+            }
+            Command::DeleteTemplate { id, revision } => {
+                match self
+                    .todo_store()
+                    .and_then(|store| store.delete_template(&id, revision))
+                {
+                    Ok(()) => self.list_templates(),
+                    Err(error) => self.emit(CoreEvent::TemplateError(error)),
+                }
+            }
             Command::ListTodos { project } => self.list_todos(&project),
             Command::ReadTodo { project, id } => {
                 match self
@@ -2184,7 +2216,15 @@ impl Actor {
     }
 
     fn todo_store(&self) -> Result<&Store, String> {
-        self.store.as_ref().ok_or("Todo store unavailable".into())
+        self.store
+            .as_ref()
+            .ok_or("Library store unavailable".into())
+    }
+    fn list_templates(&self) {
+        match self.todo_store().and_then(Store::list_templates) {
+            Ok(items) => self.emit(CoreEvent::TemplatesListed(items)),
+            Err(error) => self.emit(CoreEvent::TemplateError(error)),
+        }
     }
     fn list_todos(&self, project: &str) {
         match self
@@ -2455,6 +2495,29 @@ impl Actor {
                 store.save_meeting(&mut meeting)?;
                 self.emit(CoreEvent::MeetingUpdated(meeting.clone()));
                 Ok(mcp::meeting_detail(&meeting))
+            }),
+            mcp::Operation::ListTemplates { query } => store.list_templates().map(|items| {
+                let query = query.to_lowercase();
+                serde_json::Value::Array(
+                    items
+                        .iter()
+                        .filter(|t| t.visible_in(&project))
+                        .filter(|t| {
+                            query.is_empty()
+                                || t.name.to_lowercase().contains(&query)
+                                || t.body.to_lowercase().contains(&query)
+                        })
+                        .map(mcp::template_summary)
+                        .collect(),
+                )
+            }),
+            mcp::Operation::ReadTemplate { id } => store.read_template(id).and_then(|template| {
+                template
+                    .filter(|t| t.visible_in(&project))
+                    .map(|t| mcp::template_detail(&t))
+                    .ok_or_else(|| {
+                        format!("No template {id} for this project; call list_templates")
+                    })
             }),
             mcp::Operation::ListTodos {
                 status,
@@ -4656,6 +4719,66 @@ mod tests {
             11
         );
         assert!(serde_json::to_string(&read).unwrap().len() < mcp::MAX_OUTPUT_BYTES + 1024);
+        // Templates: global ones everywhere, project ones only at home.
+        let store = actor.store.as_ref().unwrap();
+        let global = store
+            .write_template(&templates::Write {
+                name: "Review".into(),
+                body: "Review {{file}} for {{risk}}".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let local = store
+            .write_template(&templates::Write {
+                project: Some("p".into()),
+                name: "Deploy".into(),
+                body: "Deploy to {{env}}".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mine = call(
+            &mut actor,
+            &side,
+            mcp::Operation::ListTemplates {
+                query: String::new(),
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(mine.as_array().unwrap().len(), 2);
+        assert_eq!(mine[0]["placeholders"], serde_json::json!(["file", "risk"]));
+        assert!(mine[0].get("body").is_none());
+        let theirs = call(
+            &mut actor,
+            &stranger,
+            mcp::Operation::ListTemplates {
+                query: String::new(),
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(theirs.as_array().unwrap().len(), 1);
+        assert_eq!(theirs[0]["id"], global.id);
+        assert!(
+            call(
+                &mut actor,
+                &stranger,
+                mcp::Operation::ReadTemplate {
+                    id: local.id.clone()
+                }
+            )
+            .error
+            .unwrap()
+            .contains("No template")
+        );
+        let read = call(
+            &mut actor,
+            &builder,
+            mcp::Operation::ReadTemplate { id: local.id },
+        )
+        .result
+        .unwrap();
+        assert_eq!(read["body"], "Deploy to {{env}}");
     }
     #[test]
     fn mcp_library_calls_require_live_launch_and_primary_role_for_writes() {

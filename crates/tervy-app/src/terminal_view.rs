@@ -835,6 +835,25 @@ impl TerminalView {
         }
     }
 
+    /// Insert text at the prompt without pressing Return. Multi-line text
+    /// needs bracketed paste: without it every newline would run a line.
+    pub(crate) fn insert_text(&mut self, text: &str) -> Result<(), &'static str> {
+        let Some(session) = &self.session else {
+            return Err("Start this session before inserting a template");
+        };
+        if self.exited {
+            return Err("Start this session before inserting a template");
+        }
+        if text.contains(['\n', '\r']) && !session.handle.mode().contains(TermMode::BRACKETED_PASTE)
+        {
+            return Err(
+                "This program would run each line of a multi-line template; insert it into an agent or a shell prompt instead",
+            );
+        }
+        self.paste_text(text);
+        Ok(())
+    }
+
     fn paste_text(&mut self, text: &str) {
         if let Some(session) = &self.session {
             self.write_input(keys::paste(text, session.handle.mode()));
