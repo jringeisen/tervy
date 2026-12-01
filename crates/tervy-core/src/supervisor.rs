@@ -5,7 +5,7 @@ use crate::config::{self, Config};
 use crate::env::ShellEnvironment;
 use crate::{
     agent::{self, AgentProvider},
-    ipc, layout, mcp, meetings, notes, skills,
+    ipc, layout, mcp, meetings, notes, skills, todos,
 };
 use crate::{
     process,
@@ -90,6 +90,28 @@ pub enum Command {
     },
     DeleteMeetingAudio(String),
     DeleteMeeting(String),
+    /// Per-project todos. Every reply is a Todo* event for that project.
+    ListTodos {
+        project: String,
+    },
+    ReadTodo {
+        project: String,
+        id: String,
+    },
+    WriteTodo {
+        project: String,
+        write: todos::Write,
+    },
+    CommentTodo {
+        project: String,
+        id: String,
+        body: String,
+    },
+    DeleteTodo {
+        project: String,
+        id: String,
+        revision: i64,
+    },
     ListNotes {
         query: String,
         limit: usize,
@@ -260,6 +282,25 @@ pub enum CoreEvent {
         action: &'static str,
     },
     NoteError(String),
+    TodosListed {
+        project: String,
+        items: Vec<todos::Summary>,
+    },
+    TodoRead {
+        project: String,
+        id: String,
+        todo: Option<todos::Todo>,
+    },
+    /// `from_ui` false when an agent made the change.
+    TodoSaved {
+        todo: todos::Todo,
+        from_ui: bool,
+    },
+    TodoDeleted {
+        project: String,
+        id: String,
+    },
+    TodoError(String),
     /// Approximate physical footprint of the session process tree, in bytes.
     /// Launch identity prevents delayed samples from attaching to a restart.
     MemoryUsage(Vec<(SessionId, LaunchId, Option<u64>)>),
@@ -638,6 +679,11 @@ impl Actor {
                     project.name = id.into();
                     self.config.projects.push(project);
                 }
+            }
+            // Library smoke probes need a store; keep it in memory so a
+            // benchmark never touches the owner's state.db.
+            if self.probe.as_deref() == Some("library") {
+                self.store = Store::open(std::path::Path::new(":memory:")).ok();
             }
             self.emit(CoreEvent::Config(self.config.clone()));
         } else {
@@ -1135,6 +1181,53 @@ impl Actor {
                 request_id,
                 approved,
             } => self.resolve_skill_delete(request_id, approved),
+            Command::ListTodos { project } => self.list_todos(&project),
+            Command::ReadTodo { project, id } => {
+                match self
+                    .todo_store()
+                    .and_then(|store| store.read_todo(&project, &id))
+                {
+                    Ok(todo) => self.emit(CoreEvent::TodoRead { project, id, todo }),
+                    Err(error) => self.emit(CoreEvent::TodoError(error)),
+                }
+            }
+            Command::WriteTodo { project, write } => {
+                match self
+                    .todo_store()
+                    .and_then(|store| store.write_todo(&project, &write))
+                {
+                    Ok(todo) => self.todo_saved(todo, true),
+                    Err(error) => self.emit(CoreEvent::TodoError(error)),
+                }
+            }
+            Command::CommentTodo { project, id, body } => {
+                match self
+                    .todo_store()
+                    .and_then(|store| store.comment_todo(&project, &id, "You", &body))
+                {
+                    Ok(todo) => self.todo_saved(todo, true),
+                    Err(error) => self.emit(CoreEvent::TodoError(error)),
+                }
+            }
+            Command::DeleteTodo {
+                project,
+                id,
+                revision,
+            } => {
+                match self
+                    .todo_store()
+                    .and_then(|store| store.delete_todo(&project, &id, revision))
+                {
+                    Ok(()) => {
+                        self.emit(CoreEvent::TodoDeleted {
+                            project: project.clone(),
+                            id,
+                        });
+                        self.list_todos(&project);
+                    }
+                    Err(error) => self.emit(CoreEvent::TodoError(error)),
+                }
+            }
             Command::ListNotes {
                 query,
                 limit,
@@ -2090,6 +2183,28 @@ impl Actor {
         Ok(result)
     }
 
+    fn todo_store(&self) -> Result<&Store, String> {
+        self.store.as_ref().ok_or("Todo store unavailable".into())
+    }
+    fn list_todos(&self, project: &str) {
+        match self
+            .todo_store()
+            .and_then(|store| store.list_todos(project, None, ""))
+        {
+            Ok(items) => self.emit(CoreEvent::TodosListed {
+                project: project.to_owned(),
+                items,
+            }),
+            Err(error) => self.emit(CoreEvent::TodoError(error)),
+        }
+    }
+    /// Publish a saved todo and the refreshed project list.
+    fn todo_saved(&self, todo: todos::Todo, from_ui: bool) {
+        let project = todo.project.clone();
+        self.emit(CoreEvent::TodoSaved { todo, from_ui });
+        self.list_todos(&project);
+    }
+
     fn mcp_request(&mut self, request: mcp::Request) {
         let authorized = self.entries.iter().find_map(|(id, entry)| {
             let runtime = entry.agent.as_ref()?;
@@ -2152,6 +2267,8 @@ impl Actor {
                 | mcp::Operation::WriteNote { .. }
                 | mcp::Operation::DeleteNote { .. }
                 | mcp::Operation::EditMeeting { .. }
+                | mcp::Operation::WriteTodo { .. }
+                | mcp::Operation::CommentTodo { .. }
         );
         if write && role != agent::Role::Primary {
             let _ = request.reply.send(mcp::Reply {
@@ -2339,6 +2456,38 @@ impl Actor {
                 self.emit(CoreEvent::MeetingUpdated(meeting.clone()));
                 Ok(mcp::meeting_detail(&meeting))
             }),
+            mcp::Operation::ListTodos {
+                status,
+                query,
+                limit,
+                offset,
+            } => store.list_todos(&project, *status, query).map(|items| {
+                let total = items.len();
+                let page: Vec<_> = items.into_iter().skip(*offset).take(*limit).collect();
+                let next = offset + page.len();
+                serde_json::json!({
+                    "total": total,
+                    "todos": page,
+                    "next_offset": (next < total).then_some(next),
+                })
+            }),
+            mcp::Operation::ReadTodo { id } => store.read_todo(&project, id).and_then(|todo| {
+                let todo =
+                    todo.ok_or_else(|| format!("No todo {id} in this project; call list_todos"))?;
+                Ok(mcp::todo_detail(&todo))
+            }),
+            mcp::Operation::WriteTodo { write } => store.write_todo(&project, write).map(|todo| {
+                let ack = mcp::todo_ack(&todo);
+                self.todo_saved(todo, false);
+                ack
+            }),
+            mcp::Operation::CommentTodo { id, body } => store
+                .comment_todo(&project, id, &agent_name, body)
+                .map(|todo| {
+                    let ack = mcp::todo_ack(&todo);
+                    self.todo_saved(todo, false);
+                    ack
+                }),
             mcp::Operation::DeleteNote { .. } => unreachable!(),
             mcp::Operation::ListSkills { .. }
             | mcp::Operation::ReadSkill { .. }
@@ -4297,6 +4446,216 @@ mod tests {
         assert_eq!(actions, ["started", "stopped"]);
         drop(actor);
         let _ = std::fs::remove_dir_all(folder);
+    }
+    #[test]
+    fn mcp_todos_are_project_scoped_signed_and_read_only_for_sides() {
+        let (sender, _) = mpsc::channel();
+        let (events, receiver) = async_channel::unbounded();
+        let mut actor = Actor::new(PathBuf::new(), None, sender, events);
+        actor.store = Some(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let agent = |actor: &mut Actor, project: &str, name: &str, role| {
+            let record = agent::Record {
+                id: uuid::Uuid::new_v4().to_string(),
+                project: project.into(),
+                name: name.into(),
+                cwd: PathBuf::from("/tmp"),
+                role,
+                launch_args: vec![],
+                provider: agent::Provider::Claude,
+                session_id: None,
+                parent: None,
+                snapshot_at: None,
+            };
+            let id = actor.agent_entry(record.clone(), agent::Request::New);
+            let entry = actor.entries.get_mut(&id).unwrap();
+            entry.info.launch = LaunchId(5);
+            entry.info.status = SessionStatus::Running;
+            entry.exited = false;
+            (record.id, entry.agent.as_ref().unwrap().token.clone())
+        };
+        let builder = agent(&mut actor, "p", "Builder", agent::Role::Primary);
+        let side = agent(&mut actor, "p", "Question", agent::Role::Side);
+        let stranger = agent(&mut actor, "q", "Stranger", agent::Role::Primary);
+        let call = |actor: &mut Actor, who: &(String, String), operation| {
+            let (reply, receive) = mpsc::sync_channel(1);
+            actor.mcp_request(mcp::Request {
+                envelope: mcp::Envelope {
+                    agent_id: who.0.clone(),
+                    launch: 5,
+                    token: who.1.clone(),
+                    operation,
+                },
+                reply,
+            });
+            receive.try_recv().unwrap()
+        };
+        while receiver.try_recv().is_ok() {}
+        let created = call(
+            &mut actor,
+            &builder,
+            mcp::Operation::WriteTodo {
+                write: todos::Write {
+                    title: Some("Add billing page".into()),
+                    ..Default::default()
+                },
+            },
+        )
+        .result
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["status"], "todo");
+        // The UI hears about agent changes, with a refreshed list.
+        let mut saw_saved = false;
+        let mut saw_list = false;
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                CoreEvent::TodoSaved { from_ui, .. } => saw_saved = !from_ui,
+                CoreEvent::TodosListed { project, items } => {
+                    saw_list = project == "p" && items.len() == 1
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_saved && saw_list);
+        let commented = call(
+            &mut actor,
+            &builder,
+            mcp::Operation::CommentTodo {
+                id: id.clone(),
+                body: "Routes done".into(),
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(commented["comment_count"], 1, "writes return a short ack");
+        assert!(commented.get("comments").is_none());
+        let read = call(
+            &mut actor,
+            &builder,
+            mcp::Operation::ReadTodo { id: id.clone() },
+        )
+        .result
+        .unwrap();
+        assert_eq!(read["comments"][0]["author"], "Builder");
+        assert_eq!(read["comments_omitted"], 0);
+        // Side conversations read but cannot write or comment.
+        let listed = call(
+            &mut actor,
+            &side,
+            mcp::Operation::ListTodos {
+                status: None,
+                query: String::new(),
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(listed["todos"][0]["id"], id);
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["next_offset"], serde_json::Value::Null);
+        for operation in [
+            mcp::Operation::CommentTodo {
+                id: id.clone(),
+                body: "x".into(),
+            },
+            mcp::Operation::WriteTodo {
+                write: todos::Write {
+                    title: Some("Sneaky".into()),
+                    ..Default::default()
+                },
+            },
+        ] {
+            assert!(
+                call(&mut actor, &side, operation)
+                    .error
+                    .unwrap()
+                    .contains("Read-only")
+            );
+        }
+        // Another project's agent sees nothing.
+        assert!(
+            call(
+                &mut actor,
+                &stranger,
+                mcp::Operation::ReadTodo { id: id.clone() }
+            )
+            .error
+            .unwrap()
+            .contains("No todo")
+        );
+        let empty = call(
+            &mut actor,
+            &stranger,
+            mcp::Operation::ListTodos {
+                status: None,
+                query: String::new(),
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(empty["todos"], serde_json::json!([]));
+        assert_eq!(empty["total"], 0);
+        // Paging, and read_todo keeps the newest comments within its budget.
+        for n in 0..5 {
+            call(
+                &mut actor,
+                &builder,
+                mcp::Operation::WriteTodo {
+                    write: todos::Write {
+                        title: Some(format!("Step {n}")),
+                        ..Default::default()
+                    },
+                },
+            );
+        }
+        let page = call(
+            &mut actor,
+            &builder,
+            mcp::Operation::ListTodos {
+                status: None,
+                query: String::new(),
+                limit: 2,
+                offset: 2,
+            },
+        )
+        .result
+        .unwrap();
+        assert_eq!(
+            (
+                page["total"].as_u64(),
+                page["todos"].as_array().unwrap().len()
+            ),
+            (Some(6), 2)
+        );
+        assert_eq!(page["next_offset"], 4);
+        let long = "x".repeat(todos::MAX_COMMENT);
+        for _ in 0..10 {
+            call(
+                &mut actor,
+                &builder,
+                mcp::Operation::CommentTodo {
+                    id: id.clone(),
+                    body: long.clone(),
+                },
+            );
+        }
+        let read = call(
+            &mut actor,
+            &builder,
+            mcp::Operation::ReadTodo { id: id.clone() },
+        )
+        .result
+        .unwrap();
+        let kept = read["comments"].as_array().unwrap();
+        assert!(kept.len() < 11 && kept.len() >= 4, "{}", kept.len());
+        assert_eq!(
+            read["comments_omitted"].as_u64().unwrap() as usize + kept.len(),
+            11
+        );
+        assert!(serde_json::to_string(&read).unwrap().len() < mcp::MAX_OUTPUT_BYTES + 1024);
     }
     #[test]
     fn mcp_library_calls_require_live_launch_and_primary_role_for_writes() {

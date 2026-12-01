@@ -68,6 +68,10 @@ Primary agents can list, read, create, and edit notes through `tervy_local` MCP;
 read-only side conversations can list and read. Agent-requested deletion needs
 confirmation in Tervy. Notes are stored in `state.db` and included in offline
 backups. See [Notes and MCP](notes-mcp.md) for tool arguments.
+The **Todos** section keeps a task list per project, shared with that project's
+agents: add todos, set their status, mark what each waits on, and discuss them
+in comments. Agents can list, create, update and comment on todos through
+`tervy_local` MCP, but not delete them. See [Todos and MCP](todos-mcp.md).
 Before launching or resuming a primary agent, edit its arguments in the launch
 dialog. For example, enter `--approve-for-me` for Codex. Quoted values with spaces
 are supported. Arguments are saved with each session, and new sessions prefill

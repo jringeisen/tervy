@@ -6,7 +6,12 @@ use tervy_core::notify::Notice;
 impl Workspace {
     /// Primary or side pane currently on screen in the front window.
     pub(super) fn session_on_screen(&self, id: SessionId, window: &Window) -> bool {
-        if !window.is_window_active() || self.notes_open || self.skills_open || self.meetings_open {
+        if !window.is_window_active()
+            || self.notes_open
+            || self.skills_open
+            || self.meetings_open
+            || self.todos_open
+        {
             return false;
         }
         let active = self.active();

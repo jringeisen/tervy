@@ -24,5 +24,6 @@ pub mod notes;
 pub mod notify;
 pub mod perf;
 pub mod skills;
+pub mod todos;
 
 pub mod customization;

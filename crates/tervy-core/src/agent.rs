@@ -626,7 +626,7 @@ impl AgentProvider for ClaudeProvider {
             serde_json::json!({"hooks":hooks}).to_string(),
         ]);
         if profile == LaunchProfile::ReadOnlySide {
-            args.extend(["--restricted","--strict-mcp-config","--tools=Read,Grep,Glob,mcp__tervy_local__list_skills,mcp__tervy_local__read_skill,mcp__tervy_local__read_skill_file,mcp__tervy_local__list_notes,mcp__tervy_local__read_note,mcp__tervy_local__list_processes,mcp__tervy_local__read_process_output","--disallowedTools=Edit,Write,NotebookEdit,Bash,Agent,WebFetch,WebSearch,ShareOnboardingGuide","--disable-slash-commands","--permission-mode=dontAsk"].map(str::to_owned));
+            args.extend(["--restricted","--strict-mcp-config","--tools=Read,Grep,Glob,mcp__tervy_local__list_skills,mcp__tervy_local__read_skill,mcp__tervy_local__read_skill_file,mcp__tervy_local__list_notes,mcp__tervy_local__read_note,mcp__tervy_local__list_processes,mcp__tervy_local__read_process_output,mcp__tervy_local__list_todos,mcp__tervy_local__read_todo","--disallowedTools=Edit,Write,NotebookEdit,Bash,Agent,WebFetch,WebSearch,ShareOnboardingGuide","--disable-slash-commands","--permission-mode=dontAsk"].map(str::to_owned));
         }
         if let Request::Fork { question, .. } = c.request {
             args.push(format!("{OBSERVER_PREAMBLE}\n\nQuestion: {question}"));
@@ -1086,7 +1086,7 @@ mod tests {
             [
                 "--restricted",
                 "--strict-mcp-config",
-                "--tools=Read,Grep,Glob,mcp__tervy_local__list_skills,mcp__tervy_local__read_skill,mcp__tervy_local__read_skill_file,mcp__tervy_local__list_notes,mcp__tervy_local__read_note,mcp__tervy_local__list_processes,mcp__tervy_local__read_process_output",
+                "--tools=Read,Grep,Glob,mcp__tervy_local__list_skills,mcp__tervy_local__read_skill,mcp__tervy_local__read_skill_file,mcp__tervy_local__list_notes,mcp__tervy_local__read_note,mcp__tervy_local__list_processes,mcp__tervy_local__read_process_output,mcp__tervy_local__list_todos,mcp__tervy_local__read_todo",
                 "--disallowedTools=Edit,Write,NotebookEdit,Bash,Agent,WebFetch,WebSearch,ShareOnboardingGuide",
                 "--disable-slash-commands",
                 "--permission-mode=dontAsk"

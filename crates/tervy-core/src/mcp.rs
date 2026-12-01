@@ -105,6 +105,23 @@ pub enum Operation {
     EditMeeting {
         edit: MeetingEdit,
     },
+    /// Todos of the calling agent's project.
+    ListTodos {
+        status: Option<crate::todos::Status>,
+        query: String,
+        limit: usize,
+        offset: usize,
+    },
+    ReadTodo {
+        id: String,
+    },
+    WriteTodo {
+        write: crate::todos::Write,
+    },
+    CommentTodo {
+        id: String,
+        body: String,
+    },
     /// Processes of the calling agent's project.
     ListProcesses,
     ReadProcessOutput {
@@ -268,6 +285,42 @@ pub fn meeting_summary(meeting: &crate::meetings::Meeting) -> Value {
     })
 }
 
+/// Comment text returned by read_todo, newest kept: with a 16 KiB body this
+/// stays within the same tool-output budget as process output.
+pub const MAX_TODO_COMMENT_BYTES: usize = 24 * 1024;
+
+/// A todo for read_todo: comments newest-last, trimmed to the byte budget.
+pub fn todo_detail(todo: &crate::todos::Todo) -> Value {
+    let mut bytes = 0;
+    let kept = todo
+        .comments
+        .iter()
+        .rev()
+        .take_while(|comment| {
+            bytes += comment.body.len() + comment.author.len() + 64;
+            bytes <= MAX_TODO_COMMENT_BYTES
+        })
+        .count();
+    let mut value = serde_json::to_value(todo).unwrap_or(Value::Null);
+    value["comments"] = json!(todo.comments[todo.comments.len() - kept..]);
+    value["comments_omitted"] = json!(todo.comments.len() - kept);
+    value
+}
+
+/// A short acknowledgement for writes, so a large todo never makes a saved
+/// change look like a failure (and invite a duplicate retry).
+pub fn todo_ack(todo: &crate::todos::Todo) -> Value {
+    json!({
+        "id": todo.id,
+        "title": todo.title,
+        "status": todo.status,
+        "revision": todo.revision,
+        "blocked_by": todo.blocked_by,
+        "open_blockers": todo.open_blockers,
+        "comment_count": todo.comments.len(),
+    })
+}
+
 pub fn meeting_detail(meeting: &crate::meetings::Meeting) -> Value {
     json!({
         "id": meeting.id,
@@ -327,6 +380,18 @@ fn tools(read_only: bool) -> Vec<Value> {
         ),
     ];
     result.push(tool(
+        "list_todos",
+        "List your Tervy project's todos (shared with the user and other agents), open work first: id, title, status, revision, blocked_by and open_blockers (blockers not done yet). A todo is ready when it is todo or in_progress with no open blockers. Optional status filter and title/body query; pages of up to 100 with total and next_offset.",
+        json!({"status":{"type":"string","enum":["todo","in_progress","blocked","done"]},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"offset":{"type":"integer","minimum":0}}),
+        &[],
+    ));
+    result.push(tool(
+        "read_todo",
+        "Read a todo with its description, blockers, revision and comments (newest kept; comments_omitted counts older ones left out).",
+        json!({"id":{"type":"string"}}),
+        &["id"],
+    ));
+    result.push(tool(
         "list_processes",
         "List the configured processes of your Tervy project (dev servers, queues, watchers) with status, last exit code and whether a restart is scheduled. Use the id with the other process tools.",
         json!({}),
@@ -354,6 +419,18 @@ fn tools(read_only: bool) -> Vec<Value> {
                 &["process"],
             ));
         }
+        result.push(tool(
+            "write_todo",
+            "Create a todo (title required) or update one (id and expected_revision from list_todos/read_todo required; fields you leave out keep their value). status: todo, in_progress, blocked (waiting on something outside the list), done. blocked_by: IDs of this project's todos that must be done first; replaces the whole list. Set in_progress when you start a todo and done when you finish it.",
+            json!({"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"title":{"type":"string"},"body":{"type":"string"},"status":{"type":"string","enum":["todo","in_progress","blocked","done"]},"blocked_by":{"type":"array","items":{"type":"string"},"maxItems":crate::todos::MAX_BLOCKERS}}),
+            &[],
+        ));
+        result.push(tool(
+            "comment_todo",
+            "Add a comment to a todo, signed with your agent name: progress or findings for the user and other agents, who see it when they open the todo. The user is not notified, so ask questions in your conversation instead. Needs no revision.",
+            json!({"id":{"type":"string"},"body":{"type":"string"}}),
+            &["id", "body"],
+        ));
         result.push(tool("write_note", "Create or update a scratchpad note. Updates require id and expected_revision from read_note.", json!({"id":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"expected_revision":{"type":"integer","minimum":1}}), &["title","body"]));
         result.push(tool(
             "delete_note",
@@ -456,160 +533,217 @@ pub fn run_stdio() {
                 let params = message.get("params").cloned().unwrap_or(Value::Null);
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let operation = match name {
-                    "list_skills" => Ok(Operation::ListSkills {
-                        query: args
-                            .get("query")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        limit: args
-                            .get("limit")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(50)
-                            .clamp(1, 100) as usize,
-                        offset: args
-                            .get("offset")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            .min(100_000) as usize,
-                    }),
-                    "read_skill" => args
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(|id| Operation::ReadSkill { id: id.into() })
-                        .ok_or("Missing skill ID"),
-                    "read_skill_file" => match (
-                        args.get("id").and_then(Value::as_str),
-                        args.get("path").and_then(Value::as_str),
-                    ) {
-                        (Some(id), Some(path)) => Ok(Operation::ReadSkillFile {
-                            id: id.into(),
-                            path: path.into(),
-                        }),
-                        _ => Err("Missing skill ID or file path"),
-                    },
-                    "write_skill" if !read_only => {
-                        serde_json::from_value::<crate::skills::Write>(args)
-                            .map(|write| Operation::WriteSkill { write })
-                            .map_err(|_| "Invalid skill input")
-                    }
-                    "write_skill_file" if !read_only => {
-                        serde_json::from_value::<crate::skills::FileWrite>(args)
-                            .map(|write| Operation::WriteSkillFile { write })
-                            .map_err(|_| "Invalid skill file input")
-                    }
-                    "delete_skill" if !read_only => match (
-                        args.get("id").and_then(Value::as_str),
-                        args.get("revision").and_then(Value::as_str),
-                    ) {
-                        (Some(id), Some(revision)) => Ok(Operation::DeleteSkill {
-                            id: id.into(),
-                            revision: revision.into(),
-                        }),
-                        _ => Err("Missing skill ID or revision"),
-                    },
-                    "list_notes" => Ok(Operation::ListNotes {
-                        query: args
-                            .get("query")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        limit: args
-                            .get("limit")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(50)
-                            .clamp(1, 100) as usize,
-                        offset: args
-                            .get("offset")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            .min(100_000) as usize,
-                    }),
-                    "read_note" => args
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(|id| Operation::ReadNote { id: id.into() })
-                        .ok_or("Missing note ID"),
-                    "write_note" if !read_only => {
-                        serde_json::from_value::<crate::notes::Write>(args)
-                            .map(|write| Operation::WriteNote { write })
-                            .map_err(|_| "Invalid note input")
-                    }
-                    "delete_note" if !read_only => match (
-                        args.get("id").and_then(Value::as_str),
-                        args.get("revision").and_then(Value::as_i64),
-                    ) {
-                        (Some(id), Some(revision)) => Ok(Operation::DeleteNote {
-                            id: id.into(),
-                            revision,
-                        }),
-                        _ => Err("Missing note ID or revision"),
-                    },
-                    "list_meetings" => Ok(Operation::ListMeetings {
-                        query: args
-                            .get("query")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        limit: args
-                            .get("limit")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(50)
-                            .clamp(1, 100) as usize,
-                        offset: args
-                            .get("offset")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            .min(100_000) as usize,
-                    }),
-                    "read_meeting" => args
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(|id| Operation::ReadMeeting { id: id.to_string() })
-                        .ok_or("Missing meeting ID"),
-                    "edit_meeting" if !read_only => serde_json::from_value::<MeetingEdit>(args)
-                        .map_err(|_| "Invalid meeting edit input")
-                        .and_then(|edit| {
-                            edit.validate().map_err(|_| "Invalid meeting edit input")?;
-                            Ok(Operation::EditMeeting { edit })
-                        }),
-                    "list_processes" => Ok(Operation::ListProcesses),
-                    "read_process_output" => match args.get("process").and_then(Value::as_str) {
-                        Some(process) => Ok(Operation::ReadProcessOutput {
-                            process: process.into(),
-                            lines: args
-                                .get("lines")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(200)
-                                .clamp(1, MAX_OUTPUT_LINES as u64)
-                                as usize,
-                            filter: args
-                                .get("filter")
+                // write_todo reports the exact problem, so an agent can fix
+                // its call; other tools keep their fixed messages.
+                let operation: Result<Operation, String> = if name == "write_todo" && !read_only {
+                    serde_json::from_value::<crate::todos::Write>(args.clone())
+                        .map_err(|error| format!("Invalid todo input: {error}"))
+                        .and_then(|write| {
+                            write.validate()?;
+                            Ok(Operation::WriteTodo { write })
+                        })
+                } else {
+                    match name {
+                        "list_skills" => Ok(Operation::ListSkills {
+                            query: args
+                                .get("query")
                                 .and_then(Value::as_str)
-                                .filter(|filter| !filter.is_empty())
-                                .map(|filter| filter.chars().take(200).collect()),
+                                .unwrap_or("")
+                                .to_string(),
+                            limit: args
+                                .get("limit")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(50)
+                                .clamp(1, 100) as usize,
+                            offset: args
+                                .get("offset")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(100_000) as usize,
                         }),
-                        None => Err("Missing process"),
-                    },
-                    "start_process" | "restart_process" | "stop_process" if !read_only => {
-                        match args.get("process").and_then(Value::as_str) {
-                            Some(process) => {
-                                let process = process.to_string();
-                                Ok(match name {
-                                    "start_process" => Operation::StartProcess { process },
-                                    "restart_process" => Operation::RestartProcess { process },
-                                    _ => Operation::StopProcess { process },
-                                })
-                            }
-                            None => Err("Missing process"),
+                        "read_skill" => args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| Operation::ReadSkill { id: id.into() })
+                            .ok_or("Missing skill ID"),
+                        "read_skill_file" => match (
+                            args.get("id").and_then(Value::as_str),
+                            args.get("path").and_then(Value::as_str),
+                        ) {
+                            (Some(id), Some(path)) => Ok(Operation::ReadSkillFile {
+                                id: id.into(),
+                                path: path.into(),
+                            }),
+                            _ => Err("Missing skill ID or file path"),
+                        },
+                        "write_skill" if !read_only => {
+                            serde_json::from_value::<crate::skills::Write>(args)
+                                .map(|write| Operation::WriteSkill { write })
+                                .map_err(|_| "Invalid skill input")
                         }
+                        "write_skill_file" if !read_only => {
+                            serde_json::from_value::<crate::skills::FileWrite>(args)
+                                .map(|write| Operation::WriteSkillFile { write })
+                                .map_err(|_| "Invalid skill file input")
+                        }
+                        "delete_skill" if !read_only => match (
+                            args.get("id").and_then(Value::as_str),
+                            args.get("revision").and_then(Value::as_str),
+                        ) {
+                            (Some(id), Some(revision)) => Ok(Operation::DeleteSkill {
+                                id: id.into(),
+                                revision: revision.into(),
+                            }),
+                            _ => Err("Missing skill ID or revision"),
+                        },
+                        "list_notes" => Ok(Operation::ListNotes {
+                            query: args
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            limit: args
+                                .get("limit")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(50)
+                                .clamp(1, 100) as usize,
+                            offset: args
+                                .get("offset")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(100_000) as usize,
+                        }),
+                        "read_note" => args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| Operation::ReadNote { id: id.into() })
+                            .ok_or("Missing note ID"),
+                        "write_note" if !read_only => {
+                            serde_json::from_value::<crate::notes::Write>(args)
+                                .map(|write| Operation::WriteNote { write })
+                                .map_err(|_| "Invalid note input")
+                        }
+                        "delete_note" if !read_only => match (
+                            args.get("id").and_then(Value::as_str),
+                            args.get("revision").and_then(Value::as_i64),
+                        ) {
+                            (Some(id), Some(revision)) => Ok(Operation::DeleteNote {
+                                id: id.into(),
+                                revision,
+                            }),
+                            _ => Err("Missing note ID or revision"),
+                        },
+                        "list_meetings" => Ok(Operation::ListMeetings {
+                            query: args
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            limit: args
+                                .get("limit")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(50)
+                                .clamp(1, 100) as usize,
+                            offset: args
+                                .get("offset")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(100_000) as usize,
+                        }),
+                        "read_meeting" => args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| Operation::ReadMeeting { id: id.to_string() })
+                            .ok_or("Missing meeting ID"),
+                        "edit_meeting" if !read_only => serde_json::from_value::<MeetingEdit>(args)
+                            .map_err(|_| "Invalid meeting edit input")
+                            .and_then(|edit| {
+                                edit.validate().map_err(|_| "Invalid meeting edit input")?;
+                                Ok(Operation::EditMeeting { edit })
+                            }),
+                        "list_todos" => {
+                            let status = args.get("status").and_then(Value::as_str);
+                            match status.map(crate::todos::Status::parse) {
+                                Some(None) => Err("Unknown todo status"),
+                                parsed => Ok(Operation::ListTodos {
+                                    status: parsed.flatten(),
+                                    limit: args
+                                        .get("limit")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(50)
+                                        .clamp(1, 100)
+                                        as usize,
+                                    offset: args
+                                        .get("offset")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0)
+                                        .min(crate::todos::MAX_TODOS as u64)
+                                        as usize,
+                                    query: args
+                                        .get("query")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(200)
+                                        .collect(),
+                                }),
+                            }
+                        }
+                        "read_todo" => args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| Operation::ReadTodo { id: id.into() })
+                            .ok_or("Missing todo ID"),
+                        "comment_todo" if !read_only => match (
+                            args.get("id").and_then(Value::as_str),
+                            args.get("body").and_then(Value::as_str),
+                        ) {
+                            (Some(id), Some(body)) => Ok(Operation::CommentTodo {
+                                id: id.into(),
+                                body: body.into(),
+                            }),
+                            _ => Err("Missing todo ID or comment"),
+                        },
+                        "list_processes" => Ok(Operation::ListProcesses),
+                        "read_process_output" => {
+                            match args.get("process").and_then(Value::as_str) {
+                                Some(process) => Ok(Operation::ReadProcessOutput {
+                                    process: process.into(),
+                                    lines: args
+                                        .get("lines")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(200)
+                                        .clamp(1, MAX_OUTPUT_LINES as u64)
+                                        as usize,
+                                    filter: args
+                                        .get("filter")
+                                        .and_then(Value::as_str)
+                                        .filter(|filter| !filter.is_empty())
+                                        .map(|filter| filter.chars().take(200).collect()),
+                                }),
+                                None => Err("Missing process"),
+                            }
+                        }
+                        "start_process" | "restart_process" | "stop_process" if !read_only => {
+                            match args.get("process").and_then(Value::as_str) {
+                                Some(process) => {
+                                    let process = process.to_string();
+                                    Ok(match name {
+                                        "start_process" => Operation::StartProcess { process },
+                                        "restart_process" => Operation::RestartProcess { process },
+                                        _ => Operation::StopProcess { process },
+                                    })
+                                }
+                                None => Err("Missing process"),
+                            }
+                        }
+                        _ => Err("Unknown or unavailable tool"),
                     }
-                    _ => Err("Unknown or unavailable tool"),
+                    .map_err(str::to_owned)
                 };
                 let reply = operation.map(call).unwrap_or_else(|error| Reply {
                     result: None,
-                    error: Some(error.into()),
+                    error: Some(error),
                 });
                 if let Some(error) = reply.error {
                     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":error}],"isError":true}})
@@ -680,6 +814,8 @@ mod tests {
                 "read_note",
                 "list_meetings",
                 "read_meeting",
+                "list_todos",
+                "read_todo",
                 "list_processes",
                 "read_process_output"
             ]
@@ -694,11 +830,15 @@ mod tests {
                 "read_note",
                 "list_meetings",
                 "read_meeting",
+                "list_todos",
+                "read_todo",
                 "list_processes",
                 "read_process_output",
                 "start_process",
                 "restart_process",
                 "stop_process",
+                "write_todo",
+                "comment_todo",
                 "write_note",
                 "delete_note",
                 "write_skill",

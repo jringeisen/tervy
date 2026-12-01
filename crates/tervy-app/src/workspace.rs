@@ -17,6 +17,8 @@ mod sidebar_smoke;
 mod skills_smoke;
 mod skills_view;
 mod teams_smoke;
+mod todos_smoke;
+mod todos_view;
 use crate::terminal_view::TerminalView;
 use chrono::{Local, TimeZone};
 use gpui_kit::base::Disableable as _;
@@ -134,6 +136,27 @@ pub struct Workspace {
     notes_open: bool,
     skills_open: bool,
     meetings_open: bool,
+    todos_open: bool,
+    /// Project shown in Library → Todos; None follows the active project.
+    todo_project: Option<String>,
+    /// Project the current `todo_items` were requested for.
+    todo_listed: Option<String>,
+    todo_items: Vec<tervy_core::todos::Summary>,
+    todo_selected: Option<String>,
+    todo_loaded: Option<tervy_core::todos::Todo>,
+    todo_saving: bool,
+    /// Your own title/description save is in flight.
+    todo_saving_text: bool,
+    /// Discard asked core for a fresh copy.
+    todo_discarding: bool,
+    todo_adding: bool,
+    todo_commenting: bool,
+    todo_confirm_delete: bool,
+    todo_error: Option<String>,
+    todo_new_input: Entity<InputState>,
+    todo_title_input: Entity<InputState>,
+    todo_body_input: Entity<TextareaState>,
+    todo_comment_input: Entity<InputState>,
     notes_expanded: bool,
     skills_expanded: bool,
     skill_sources_expanded: BTreeSet<String>,
@@ -315,6 +338,38 @@ impl Workspace {
                     cx.notify();
                 }
             });
+        let todo_new_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a todo and press Return"));
+        let todo_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
+        let todo_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 20)
+                .placeholder("Description, acceptance criteria, notes")
+        });
+        let todo_comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment and press Return"));
+        let todo_subscriptions = vec![
+            cx.subscribe_in(&todo_new_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_todo(cx);
+                }
+            }),
+            cx.subscribe_in(&todo_comment_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.comment_on_todo(cx);
+                }
+            }),
+            cx.subscribe_in(&todo_title_input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&todo_body_input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
         let skill_search_subscription =
             cx.subscribe_in(&skill_search_input, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
@@ -406,6 +461,10 @@ impl Workspace {
                 }
                 if this.perf_layout == "modal-focus" {
                     this.smoke_modal_focus(window, cx);
+                    return;
+                }
+                if this.perf_layout == "todos" {
+                    this.smoke_todos(window, cx);
                     return;
                 }
                 if this.perf_layout == "notify" {
@@ -514,6 +573,23 @@ impl Workspace {
             notes_open: false,
             skills_open: false,
             meetings_open: false,
+            todos_open: false,
+            todo_project: None,
+            todo_listed: None,
+            todo_items: Vec::new(),
+            todo_selected: None,
+            todo_loaded: None,
+            todo_saving: false,
+            todo_saving_text: false,
+            todo_discarding: false,
+            todo_adding: false,
+            todo_commenting: false,
+            todo_confirm_delete: false,
+            todo_error: None,
+            todo_new_input,
+            todo_title_input,
+            todo_body_input,
+            todo_comment_input,
             notes_expanded: false,
             skills_expanded: false,
             skill_sources_expanded: BTreeSet::new(),
@@ -627,7 +703,10 @@ impl Workspace {
                 skill_name_subscription,
                 skill_content_subscription,
                 skill_file_subscription,
-            ],
+            ]
+            .into_iter()
+            .chain(todo_subscriptions)
+            .collect(),
         }
     }
     fn empty_control(&self) -> bool {
@@ -669,6 +748,13 @@ impl Workspace {
     }
     fn event(&mut self, event: CoreEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            event @ (CoreEvent::TodosListed { .. }
+            | CoreEvent::TodoRead { .. }
+            | CoreEvent::TodoSaved { .. }
+            | CoreEvent::TodoDeleted { .. }
+            | CoreEvent::TodoError(_)) => {
+                let _ = self.todo_event(event, window, cx);
+            }
             CoreEvent::MeetingsListed(meetings) => {
                 self.meetings = meetings;
                 if self.meeting_selected.is_none()
@@ -1088,6 +1174,7 @@ impl Workspace {
                 self.start_notification_clicks(window, cx);
                 self.refresh_skills(cx);
                 self.refresh_notes(cx);
+                self.refresh_todos();
                 self.core.send(CoreCommand::ListMeetings);
                 if self.active_project.is_none() {
                     self.active_project = self.projects.first().map(|project| project.id.clone());
@@ -2016,7 +2103,7 @@ impl Workspace {
         }
     }
     fn visible_ids(&self) -> Vec<SessionId> {
-        if self.skills_open || self.notes_open || self.meetings_open {
+        if self.skills_open || self.notes_open || self.meetings_open || self.todos_open {
             return vec![];
         }
         let mut ids = self.active().into_iter().collect::<Vec<_>>();
@@ -2197,6 +2284,7 @@ impl Workspace {
         self.notes_open = false;
         self.skills_open = false;
         self.meetings_open = false;
+        self.todos_open = false;
         if self.sidebar_focus.contains_focused(window, cx) {
             self.focus.focus(window, cx);
         }
@@ -2274,6 +2362,7 @@ impl Workspace {
         self.notes_open = false;
         self.skills_open = false;
         self.meetings_open = false;
+        self.todos_open = false;
         if self.sidebar_focus.contains_focused(window, cx) {
             self.focus.focus(window, cx);
         }
@@ -2567,6 +2656,11 @@ impl Workspace {
         }
         if self.notes_open {
             self.note_search_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        if self.todos_open {
+            self.todo_new_input
                 .update(cx, |input, cx| input.focus(window, cx));
             return;
         }
@@ -3129,6 +3223,7 @@ fn status_indicator(info: &SessionInfo, theme: &Theme) -> impl IntoElement {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_todo_project(cx);
         // Split state belongs to this view, rather than render-local keyed
         // state: keyboard actions must resize it after rendering completes.
         if let Some(parent) = self.active()
@@ -4223,6 +4318,58 @@ impl Render for Workspace {
                 );
             }
         }
+        let open_todos = self
+            .todo_items
+            .iter()
+            .filter(|item| item.status != tervy_core::todos::Status::Done)
+            .count();
+        project_list = project_list.child(
+            h_flex()
+                .id("todos-library-row")
+                .relative()
+                .min_w_0()
+                .flex_shrink_0()
+                .px_2()
+                .h(px(30.))
+                .rounded_md()
+                .gap_1()
+                .child(self.sidebar_indicator(SidebarRow::Todos, window, cx))
+                .when(self.todos_open, |row| row.bg(active_bg))
+                .hover(|style| {
+                    style.bg(if self.todos_open {
+                        active_bg
+                    } else {
+                        sidebar_hover
+                    })
+                })
+                // Aligns with the expand chevrons of the neighbouring rows.
+                .child(div().w(px(22.)).flex_shrink_0())
+                .child(
+                    gpui_kit::component::Icon::new(IconName::Check)
+                        .size(px(15.))
+                        .text_color(sidebar_muted),
+                )
+                .child(
+                    Button::new("todos-library")
+                        .small()
+                        .ghost()
+                        .flex_1()
+                        .min_w_0()
+                        .px_0()
+                        .child(div().w_full().text_left().child("Todos"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.click_sidebar_row(SidebarRow::Todos, window, cx)
+                        })),
+                )
+                .when(open_todos > 0, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(sidebar_muted)
+                            .child(open_todos.to_string()),
+                    )
+                }),
+        );
         project_list = project_list.child(
             h_flex()
                 .id("meetings-library-row")
@@ -4460,11 +4607,12 @@ impl Render for Workspace {
             .find(|project| Some(&project.id) == self.active_project.as_ref())
             .map(|project| project.name.clone())
             .unwrap_or_else(|| "Workspace".into());
-        let project_name = if self.skills_open || self.notes_open || self.meetings_open {
-            "Library".to_string()
-        } else {
-            project_name
-        };
+        let project_name =
+            if self.skills_open || self.notes_open || self.meetings_open || self.todos_open {
+                "Library".to_string()
+            } else {
+                project_name
+            };
         let mut content = v_flex().flex_1().min_w_0().h_full().child(
             h_flex()
                 .px_4()
@@ -4519,6 +4667,8 @@ impl Render for Workspace {
                                             "Notes"
                                         } else if self.meetings_open {
                                             "Meetings"
+                                        } else if self.todos_open {
+                                            "Todos"
                                         } else {
                                             "Overview"
                                         }
@@ -4558,7 +4708,8 @@ impl Render for Workspace {
                     self.active_project.is_some()
                         && !self.skills_open
                         && !self.notes_open
-                        && !self.meetings_open,
+                        && !self.meetings_open
+                        && !self.todos_open,
                     |header| {
                         header.child(
                             Button::new("toolbar-new-terminal")
@@ -4579,6 +4730,8 @@ impl Render for Workspace {
             content = content.child(self.notes_content(cx));
         } else if self.meetings_open {
             content = content.child(self.meetings_content(cx));
+        } else if self.todos_open {
+            content = content.child(self.todos_content(window, cx));
         } else if let Some(side) = self
             .active()
             .and_then(|id| self.side_panes.get(&id))

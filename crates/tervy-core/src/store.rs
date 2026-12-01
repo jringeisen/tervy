@@ -14,6 +14,13 @@ pub struct Orphan {
 pub struct Store {
     connection: Connection,
 }
+fn unix_now() -> Result<i64, String> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         let connection = Connection::open(path).map_err(|e| e.to_string())?;
@@ -29,7 +36,7 @@ impl Store {
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|e| e.to_string())?;
-        if version > 6 {
+        if version > 7 {
             return Err("state.db was created by a newer Tervy; refusing to change it".into());
         }
         if version == 0 {
@@ -66,6 +73,10 @@ impl Store {
         }
         if version < 6 {
             connection.execute_batch("BEGIN IMMEDIATE; CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX notes_recent ON notes(updated_at DESC, id); PRAGMA user_version=6; COMMIT;").map_err(|e| e.to_string())?;
+        }
+        if version < 7 {
+            // blocked_by is a JSON array of todo IDs in the same project.
+            connection.execute_batch("BEGIN IMMEDIATE; CREATE TABLE todos (id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, blocked_by TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX todos_project ON todos(project, updated_at DESC); CREATE TABLE todo_comments (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX todo_comments_todo ON todo_comments(todo_id, created_at); PRAGMA user_version=7; COMMIT;").map_err(|e| e.to_string())?;
         }
         Ok(Self { connection })
     }
@@ -188,6 +199,309 @@ impl Store {
             return Err("Note changed or was deleted; reload before deleting".into());
         }
         Ok(())
+    }
+    /// Every todo of a project as (id, status, blocked_by), for open-blocker
+    /// and cycle checks.
+    fn todo_graph(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::HashMap<String, (crate::todos::Status, Vec<String>)>, String>
+    {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id,status,blocked_by FROM todos WHERE project=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([project], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            let (id, status, blocked_by) = row.map_err(|e| e.to_string())?;
+            let status = crate::todos::Status::parse(&status).ok_or("Corrupt todo status")?;
+            let blocked_by = serde_json::from_str(&blocked_by).map_err(|e| e.to_string())?;
+            Ok((id, (status, blocked_by)))
+        })
+        .collect()
+    }
+    fn open_blockers(
+        graph: &std::collections::HashMap<String, (crate::todos::Status, Vec<String>)>,
+        blocked_by: &[String],
+    ) -> Vec<String> {
+        blocked_by
+            .iter()
+            .filter(|id| {
+                graph
+                    .get(*id)
+                    .is_some_and(|(status, _)| *status != crate::todos::Status::Done)
+            })
+            .cloned()
+            .collect()
+    }
+    /// Todos of a project, optionally one status and a case-insensitive
+    /// title/body query. Open work first (in progress, to do, blocked), then
+    /// done; newest change first within each.
+    pub fn list_todos(
+        &self,
+        project: &str,
+        status: Option<crate::todos::Status>,
+        query: &str,
+    ) -> Result<Vec<crate::todos::Summary>, String> {
+        let graph = self.todo_graph(project)?;
+        let mut statement = self.connection.prepare("SELECT t.id,t.title,t.status,t.blocked_by,t.revision,t.updated_at,(SELECT COUNT(*) FROM todo_comments c WHERE c.todo_id=t.id) FROM todos t WHERE t.project=?1 AND (?2='' OR t.status=?2) AND (?3='' OR instr(lower(t.title),lower(?3))>0 OR instr(lower(t.body),lower(?3))>0) ORDER BY CASE t.status WHEN 'in_progress' THEN 0 WHEN 'todo' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END, t.updated_at DESC, t.id LIMIT ?4").map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map(
+                params![
+                    project,
+                    status.map_or("", crate::todos::Status::as_str),
+                    query,
+                    crate::todos::MAX_TODOS as i64
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            let (id, title, status, blocked_by, revision, updated_at, comments) =
+                row.map_err(|e| e.to_string())?;
+            let blocked_by: Vec<String> =
+                serde_json::from_str(&blocked_by).map_err(|e| e.to_string())?;
+            Ok(crate::todos::Summary {
+                open_blockers: Self::open_blockers(&graph, &blocked_by),
+                id,
+                title,
+                status: crate::todos::Status::parse(&status).ok_or("Corrupt todo status")?,
+                blocked_by,
+                comment_count: comments as usize,
+                revision,
+                updated_at,
+            })
+        })
+        .collect()
+    }
+    pub fn read_todo(&self, project: &str, id: &str) -> Result<Option<crate::todos::Todo>, String> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT title,body,status,blocked_by,revision,created_at,updated_at FROM todos WHERE id=?1 AND project=?2",
+                params![id, project],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((title, body, status, blocked_by, revision, created_at, updated_at)) = row else {
+            return Ok(None);
+        };
+        let blocked_by: Vec<String> =
+            serde_json::from_str(&blocked_by).map_err(|e| e.to_string())?;
+        let graph = self.todo_graph(project)?;
+        let mut statement = self
+            .connection
+            .prepare("SELECT id,author,body,created_at FROM todo_comments WHERE todo_id=?1 ORDER BY created_at, rowid")
+            .map_err(|e| e.to_string())?;
+        let comments = statement
+            .query_map([id], |row| {
+                Ok(crate::todos::Comment {
+                    id: row.get(0)?,
+                    author: row.get(1)?,
+                    body: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(Some(crate::todos::Todo {
+            id: id.to_owned(),
+            project: project.to_owned(),
+            title,
+            body,
+            status: crate::todos::Status::parse(&status).ok_or("Corrupt todo status")?,
+            open_blockers: Self::open_blockers(&graph, &blocked_by),
+            blocked_by,
+            revision,
+            created_at,
+            updated_at,
+            comments,
+        }))
+    }
+    pub fn write_todo(
+        &self,
+        project: &str,
+        write: &crate::todos::Write,
+    ) -> Result<crate::todos::Todo, String> {
+        write.validate()?;
+        let now = unix_now()?;
+        let graph = self.todo_graph(project)?;
+        let existing = match &write.id {
+            Some(id) => Some(
+                self.read_todo(project, id)?
+                    .ok_or("Todo not found in this project")?,
+            ),
+            None => None,
+        };
+        if existing.is_none() && graph.len() >= crate::todos::MAX_TODOS {
+            return Err(format!(
+                "A project can hold at most {} todos; delete done ones first",
+                crate::todos::MAX_TODOS
+            ));
+        }
+        let id = write
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut blocked_by = write
+            .blocked_by
+            .clone()
+            .or_else(|| existing.as_ref().map(|todo| todo.blocked_by.clone()))
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        blocked_by.retain(|blocker| seen.insert(blocker.clone()));
+        if write.blocked_by.is_some() {
+            if let Some(missing) = blocked_by
+                .iter()
+                .find(|blocker| !graph.contains_key(*blocker))
+            {
+                return Err(format!("blocked_by: no todo {missing} in this project"));
+            }
+            let edges = graph
+                .iter()
+                .map(|(id, (_, blockers))| (id.clone(), blockers.clone()))
+                .collect();
+            if crate::todos::creates_cycle(&id, &blocked_by, &edges) {
+                return Err("blocked_by would make todos wait on each other in a cycle".into());
+            }
+        }
+        let title = write
+            .title
+            .as_deref()
+            .map(str::trim)
+            .or(existing.as_ref().map(|todo| todo.title.as_str()))
+            .unwrap_or_default()
+            .to_owned();
+        let body = write
+            .body
+            .clone()
+            .or_else(|| existing.as_ref().map(|todo| todo.body.clone()))
+            .unwrap_or_default();
+        let status = write
+            .status
+            .or(existing.as_ref().map(|todo| todo.status))
+            .unwrap_or(crate::todos::Status::Todo);
+        let blocked_json = serde_json::to_string(&blocked_by).map_err(|e| e.to_string())?;
+        if existing.is_some() {
+            let affected = self.connection.execute("UPDATE todos SET title=?1,body=?2,status=?3,blocked_by=?4,revision=revision+1,updated_at=?5 WHERE id=?6 AND project=?7 AND revision=?8", params![title, body, status.as_str(), blocked_json, now, id, project, write.expected_revision]).map_err(|e| e.to_string())?;
+            if affected == 0 {
+                return Err("Todo changed since you read it; read it again before saving".into());
+            }
+        } else {
+            self.connection.execute("INSERT INTO todos(id,project,title,body,status,blocked_by,revision,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)", params![id, project, title, body, status.as_str(), blocked_json, now]).map_err(|e| e.to_string())?;
+        }
+        self.read_todo(project, &id)?
+            .ok_or("Saved todo could not be read".into())
+    }
+    pub fn comment_todo(
+        &self,
+        project: &str,
+        id: &str,
+        author: &str,
+        body: &str,
+    ) -> Result<crate::todos::Todo, String> {
+        crate::todos::validate_comment(body)?;
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM todo_comments c JOIN todos t ON t.id=c.todo_id WHERE t.id=?1 AND t.project=?2",
+                params![id, project],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if self.read_todo(project, id)?.is_none() {
+            return Err("Todo not found in this project".into());
+        }
+        if count as usize >= crate::todos::MAX_COMMENTS {
+            return Err(format!(
+                "A todo can hold at most {} comments",
+                crate::todos::MAX_COMMENTS
+            ));
+        }
+        let now = unix_now()?;
+        let author: String = author
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        self.connection
+            .execute(
+                "INSERT INTO todo_comments(id,todo_id,author,body,created_at) VALUES (?1,?2,?3,?4,?5)",
+                params![uuid::Uuid::new_v4().to_string(), id, author, body.trim(), now],
+            )
+            .map_err(|e| e.to_string())?;
+        self.connection
+            .execute(
+                "UPDATE todos SET updated_at=?1 WHERE id=?2",
+                params![now, id],
+            )
+            .map_err(|e| e.to_string())?;
+        self.read_todo(project, id)?
+            .ok_or("Todo could not be read".into())
+    }
+    /// Delete a todo and drop it from others' `blocked_by` (bumping their
+    /// revision, since their content changed).
+    pub fn delete_todo(&self, project: &str, id: &str, revision: i64) -> Result<(), String> {
+        let graph = self.todo_graph(project)?;
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let affected = transaction
+            .execute(
+                "DELETE FROM todos WHERE id=?1 AND project=?2 AND revision=?3",
+                params![id, project, revision],
+            )
+            .map_err(|e| e.to_string())?;
+        if affected == 0 {
+            return Err("Todo changed or was deleted; reload before deleting".into());
+        }
+        transaction
+            .execute("DELETE FROM todo_comments WHERE todo_id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        let now = unix_now()?;
+        for (other, (_, blockers)) in &graph {
+            if blockers.iter().any(|blocker| blocker == id) {
+                let kept: Vec<_> = blockers.iter().filter(|b| *b != id).collect();
+                transaction
+                    .execute(
+                        "UPDATE todos SET blocked_by=?1,revision=revision+1,updated_at=?2 WHERE id=?3",
+                        params![serde_json::to_string(&kept).map_err(|e| e.to_string())?, now, other],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        transaction.commit().map_err(|e| e.to_string())
     }
     pub fn save_agent(&self, record: &crate::agent::Record) -> Result<(), String> {
         let json = serde_json::to_string(record).map_err(|e| e.to_string())?;
@@ -338,6 +652,153 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upgrading_a_version_6_database_keeps_notes_and_adds_todos() {
+        let path = std::env::temp_dir().join(format!("tervy-v6-{}.db", uuid::Uuid::new_v4()));
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch("CREATE TABLE session_ledger (sid INTEGER PRIMARY KEY, leader_started_at INTEGER NOT NULL, launch_id TEXT NOT NULL, owner TEXT NOT NULL); CREATE TABLE agents (id TEXT PRIMARY KEY, record TEXT NOT NULL); CREATE TABLE ui_state (id INTEGER PRIMARY KEY CHECK(id=1), layout TEXT NOT NULL); CREATE TABLE meetings (id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, record TEXT NOT NULL); CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL); INSERT INTO notes VALUES ('11111111-1111-4111-8111-111111111111','Kept','Body',3,1); PRAGMA user_version=6;").unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let note = store
+            .read_note("11111111-1111-4111-8111-111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!((note.title.as_str(), note.revision), ("Kept", 3));
+        let todo = store
+            .write_todo(
+                "p",
+                &crate::todos::Write {
+                    title: Some("New".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Duplicate blockers collapse, keeping order.
+        let other = store
+            .write_todo(
+                "p",
+                &crate::todos::Write {
+                    title: Some("Other".into()),
+                    blocked_by: Some(vec![todo.id.clone(), todo.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(other.blocked_by, std::slice::from_ref(&todo.id));
+        drop(store);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+    #[test]
+    fn todos_are_per_project_revisioned_and_track_blockers() {
+        use crate::todos::{Status, Write};
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        let create = |title: &str| Write {
+            title: Some(title.into()),
+            ..Default::default()
+        };
+        let schema = store.write_todo("p", &create("Write schema")).unwrap();
+        assert_eq!((schema.revision, schema.status), (1, Status::Todo));
+        let api = store
+            .write_todo(
+                "p",
+                &Write {
+                    blocked_by: Some(vec![schema.id.clone()]),
+                    ..create("Build API")
+                },
+            )
+            .unwrap();
+        assert_eq!(api.open_blockers, std::slice::from_ref(&schema.id));
+        let other = store.write_todo("q", &create("Elsewhere")).unwrap();
+        // Blockers must live in the same project, and the graph stays acyclic.
+        let error = store
+            .write_todo(
+                "p",
+                &Write {
+                    blocked_by: Some(vec![other.id.clone()]),
+                    ..create("Cross")
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("no todo"), "{error}");
+        let error = store
+            .write_todo(
+                "p",
+                &Write {
+                    id: Some(schema.id.clone()),
+                    expected_revision: Some(1),
+                    blocked_by: Some(vec![api.id.clone()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("cycle"), "{error}");
+        // Other projects cannot read or edit it.
+        assert!(store.read_todo("q", &schema.id).unwrap().is_none());
+        // Partial update keeps other fields; stale revisions are refused.
+        let done = store
+            .write_todo(
+                "p",
+                &Write {
+                    id: Some(schema.id.clone()),
+                    expected_revision: Some(1),
+                    status: Some(Status::Done),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!((done.title.as_str(), done.revision), ("Write schema", 2));
+        assert!(
+            store
+                .write_todo(
+                    "p",
+                    &Write {
+                        id: Some(schema.id.clone()),
+                        expected_revision: Some(1),
+                        title: Some("Late".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+                .contains("changed")
+        );
+        let listed = store.list_todos("p", None, "").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].title, "Build API", "open work first");
+        assert!(listed[0].open_blockers.is_empty() && listed[0].ready());
+        assert_eq!(
+            store.list_todos("p", Some(Status::Done), "").unwrap().len(),
+            1
+        );
+        assert_eq!(store.list_todos("p", None, "SCHEMA").unwrap().len(), 1);
+        // Comments append without a revision bump.
+        let commented = store
+            .comment_todo("p", &api.id, "Claude\u{7}", "Started on the routes")
+            .unwrap();
+        assert_eq!(commented.revision, api.revision);
+        assert_eq!(commented.comments[0].author, "Claude");
+        assert!(store.comment_todo("q", &api.id, "x", "nope").is_err());
+        assert_eq!(store.list_todos("p", None, "").unwrap()[0].comment_count, 1);
+        // Deleting a blocker removes it from dependents and bumps them.
+        store.delete_todo("p", &schema.id, 2).unwrap();
+        let api_after = store.read_todo("p", &api.id).unwrap().unwrap();
+        assert!(api_after.blocked_by.is_empty());
+        assert_eq!(api_after.revision, api.revision + 1);
+        assert!(store.delete_todo("p", &api.id, 1).is_err(), "stale delete");
+        store.delete_todo("p", &api.id, api_after.revision).unwrap();
+        let comments: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM todo_comments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(comments, 0);
+    }
+    #[test]
     fn notes_persist_and_reject_stale_edits() {
         let directory = std::env::temp_dir().join(format!("tervy-notes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
@@ -423,7 +884,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let current = ProcessIdentity::read(std::process::id() as i32).unwrap();
         // A stale record points at this live test process, but carries a
         // different birth time. Recovery must never offer it as an orphan.
@@ -443,7 +904,7 @@ mod tests {
         assert_eq!(count, 0);
         store
             .connection
-            .pragma_update(None, "user_version", 7)
+            .pragma_update(None, "user_version", 8)
             .unwrap();
         drop(store);
         assert!(Store::open(&path).err().unwrap().contains("newer Tervy"));

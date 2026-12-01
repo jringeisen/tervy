@@ -41,6 +41,7 @@ impl Workspace {
         self.skills_expanded = true;
         self.notes_open = false;
         self.meetings_open = false;
+        self.todos_open = false;
         self.palette_open = false;
         self.save_layout();
         self.refresh_skills(cx);
@@ -192,6 +193,7 @@ impl Workspace {
         }
         self.skills_open = true;
         self.meetings_open = false;
+        self.todos_open = false;
         self.notes_open = false;
         self.skills_expanded = true;
         self.skill_selected = Some(id.clone());
@@ -212,6 +214,7 @@ impl Workspace {
         self.skills_open = true;
         self.notes_open = false;
         self.meetings_open = false;
+        self.todos_open = false;
         self.skills_expanded = true;
         self.skill_selected = None;
         self.skill_loaded = None;

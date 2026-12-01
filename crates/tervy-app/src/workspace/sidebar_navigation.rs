@@ -7,6 +7,7 @@ pub(super) enum SidebarRow {
     SkillSource(String),
     Skill(String),
     Notes,
+    Todos,
     Meetings,
     Note(String),
     Meeting(String),
@@ -143,6 +144,7 @@ impl Workspace {
                     .map(|note| SidebarRow::Note(note.id.clone())),
             );
         }
+        rows.push(SidebarRow::Todos);
         rows.push(SidebarRow::Meetings);
         if self.meetings_expanded {
             rows.extend(
@@ -184,6 +186,11 @@ impl Workspace {
                             SidebarRow::Notes
                         }
                     })
+                    .filter(|row| rows.contains(row))
+            })
+            .or_else(|| {
+                self.todos_open
+                    .then_some(SidebarRow::Todos)
                     .filter(|row| rows.contains(row))
             })
             .or_else(|| {
@@ -268,7 +275,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focus_search = matches!(row, SidebarRow::Skills | SidebarRow::Notes);
+        let focus_search = matches!(
+            row,
+            SidebarRow::Skills | SidebarRow::Notes | SidebarRow::Todos
+        );
         let opened = match &row {
             SidebarRow::Skills => self.open_skills(window, cx),
             SidebarRow::SkillSource(source) => {
@@ -287,6 +297,7 @@ impl Workspace {
                 self.skills_open && self.skill_selected.as_ref() == Some(id)
             }
             SidebarRow::Notes => self.open_notes(window, cx),
+            SidebarRow::Todos => self.open_todos(window, cx),
             SidebarRow::Meetings => {
                 self.open_meetings(window, cx);
                 true
@@ -339,6 +350,9 @@ impl Workspace {
             Some(SidebarRow::Skill(id)) => self.select_skill(id, window, cx),
             Some(SidebarRow::Notes) => {
                 self.open_notes(window, cx);
+            }
+            Some(SidebarRow::Todos) => {
+                self.open_todos(window, cx);
             }
             Some(SidebarRow::Meetings) => self.open_meetings(window, cx),
             Some(SidebarRow::Note(id)) => self.select_note(id, window, cx),
