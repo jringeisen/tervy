@@ -112,7 +112,12 @@ impl Element for TerminalElement {
                 if view.size != dimensions {
                     session.handle.resize(dimensions);
                 }
-                view.snapshot = Some(session.handle.snapshot(&view.palette));
+                view.snapshot = Some(
+                    match view.find.as_mut().and_then(|find| find.search.as_mut()) {
+                        Some(search) => session.handle.snapshot_with_search(&view.palette, search),
+                        None => session.handle.snapshot(&view.palette),
+                    },
+                );
             }
             view.size = dimensions;
         });

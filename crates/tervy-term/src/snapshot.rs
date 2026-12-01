@@ -2,6 +2,7 @@
 //! ASCII neighbors batch into runs. Wide/fallback glyphs get their own cell
 //! anchor so a shaping engine's advances cannot move later terminal columns.
 
+use crate::search::Highlights;
 use crate::terminal::EventProxy;
 use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::term::cell::Flags;
@@ -92,6 +93,16 @@ impl Palette {
                 0x586473, 0xb83d3d, 0x357e46, 0x916a16, 0x316ba6, 0x964da5, 0x287c80, 0xffffff,
             ]
             .map(rgb),
+        }
+    }
+
+    /// Unfocused find matches: the theme's yellow, mixed into the background.
+    fn find_background(&self) -> Rgb {
+        let mix = |ink: u8, paper: u8| ((u16::from(ink) * 2 + u16::from(paper) * 3) / 5) as u8;
+        Rgb {
+            r: mix(self.ansi[3].r, self.background.r),
+            g: mix(self.ansi[3].g, self.background.g),
+            b: mix(self.ansi[3].b, self.background.b),
         }
     }
 
@@ -197,7 +208,19 @@ pub struct RenderSnapshot {
 
 impl RenderSnapshot {
     pub fn from_term(term: &Term<EventProxy>, palette: &Palette) -> Self {
+        Self::from_term_with(term, palette, &Highlights::default())
+    }
+
+    /// `highlights.matches` must be sorted and non-overlapping, as RegexIter
+    /// yields them; cells are visited in grid order, so one cursor suffices.
+    pub fn from_term_with(
+        term: &Term<EventProxy>,
+        palette: &Palette,
+        highlights: &Highlights,
+    ) -> Self {
         let content = term.renderable_content();
+        let mut next_match = 0;
+        let found = palette.find_background();
         let mut result = Self {
             runs: Vec::new(),
             backgrounds: Vec::new(),
@@ -239,6 +262,27 @@ impl RenderSnapshot {
                     g: fade(foreground.g, background.g),
                     b: fade(foreground.b, background.b),
                 };
+            }
+            while highlights
+                .matches
+                .get(next_match)
+                .is_some_and(|m| *m.end() < indexed.point)
+            {
+                next_match += 1;
+            }
+            if highlights
+                .focused
+                .as_ref()
+                .is_some_and(|m| m.contains(&indexed.point))
+            {
+                background = palette.ansi[3];
+                foreground = palette.background;
+            } else if highlights
+                .matches
+                .get(next_match)
+                .is_some_and(|m| m.contains(&indexed.point))
+            {
+                background = found;
             }
             if content
                 .selection

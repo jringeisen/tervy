@@ -135,6 +135,12 @@ pub struct Grid<T> {
 
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
+
+    /// Tervy: total lines ever rotated into history. Unlike `history_size`,
+    /// it keeps counting once scrollback is full, so callers can re-anchor
+    /// grid points across new output.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    scrolled_lines: u64,
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
@@ -142,12 +148,20 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         Grid {
             raw: Storage::with_capacity(lines, columns),
             max_scroll_limit,
+            scrolled_lines: 0,
             display_offset: 0,
             saved_cursor: Cursor::default(),
             cursor: Cursor::default(),
             lines,
             columns,
         }
+    }
+
+    /// Tervy: total lines rotated upward through the whole screen, including
+    /// lines that fell off a full scrollback.
+    #[inline]
+    pub fn scrolled_lines(&self) -> u64 {
+        self.scrolled_lines
     }
 
     /// Update the size of the scrollback history.
@@ -270,6 +284,9 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Only rotate the entire history if the active region starts at the top.
         if region.start == 0 {
+            // Tervy: count lines moved toward history, saturating.
+            self.scrolled_lines = self.scrolled_lines.saturating_add(positions as u64);
+
             // Create scrollback for the new lines.
             self.increase_scroll_limit(positions);
 

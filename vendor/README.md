@@ -26,6 +26,9 @@ fixture datasets and integration-target manifest entries are omitted.
   old reader, the worker replaces the event sink before attaching a fresh PTY.
   This keeps query replies and lifecycle events bound to the new instance while
   preserving the process's grid and history (ADR-027).
+  `Grid::scrolled_lines` is a Tervy counter of lines rotated into history. It
+  keeps counting after scrollback is full, so find can re-anchor its focused
+  match across new output.
 - `vte` **0.15.0**, MIT OR Apache-2.0, VTE contributors:
   [upstream](https://github.com/alacritty/vte).
   OSC payload length under `std` is capped at **160 KiB** (the Vec allocation
@@ -36,7 +39,7 @@ fixture datasets and integration-target manifest entries are omitted.
 
 🧪 Reason: M1/A10's registry-source probe retained 100,000 combining marks in one
 cell and a 100 KB hyperlink. Fixed scrollback length alone did not bound memory.
-The dependency versions are unchanged; the event-sink setter is the only public API addition. No GPL code is used.
+The dependency versions are unchanged; the event-sink setter and `Grid::scrolled_lines` are the only public API additions. No GPL code is used.
 Tervy regression tests cover oversized OSC, recovery, normal clipboard/title
 sequences, links and combining clusters. Reapply or remove these small patches
 deliberately on a dependency upgrade; inspect the registry diff first.

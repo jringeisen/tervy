@@ -175,6 +175,7 @@ review it again. Invalid proposals leave the live configuration untouched.
 | Reload config; recover previous sessions; quit | Cmd-P; Cmd-Q also quits |
 | Select all / copy / paste / clear history | Cmd-A / Cmd-C / Cmd-V / Cmd-K |
 | Scroll history by page / to top or bottom | Shift-PageUp/Down / Cmd-Home/End |
+| Find in terminal output | Cmd-F; Enter or Cmd-G for older matches, Shift-Enter or Cmd-Shift-G for newer; `.*` toggles regex; Esc closes |
 | Open a visible terminal hyperlink | Cmd-P → Open Link |
 
 Closing a process tab hides it; stopping and removing it are separate explicit

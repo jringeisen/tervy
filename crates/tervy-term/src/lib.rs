@@ -6,6 +6,7 @@
 //!
 pub mod keys;
 pub mod pty;
+pub mod search;
 pub mod snapshot;
 pub mod terminal;
 

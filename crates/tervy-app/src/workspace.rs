@@ -3,6 +3,7 @@
 mod agent_form;
 mod agent_form_smoke;
 mod customization_smoke;
+mod find_smoke;
 mod meetings_view;
 mod modal_focus_smoke;
 mod notes_smoke;
@@ -398,6 +399,10 @@ impl Workspace {
                 }
                 if this.perf_layout == "modal-focus" {
                     this.smoke_modal_focus(window, cx);
+                    return;
+                }
+                if this.perf_layout == "find" {
+                    this.smoke_find(window, cx);
                     return;
                 }
                 if this.perf_layout == "skills" {

@@ -225,6 +225,21 @@ impl TerminalHandle {
         RenderSnapshot::from_term(&term, palette)
     }
 
+    /// Snapshot with find highlights, under the same single Term lock.
+    pub fn snapshot_with_search(
+        &self,
+        palette: &Palette,
+        search: &mut crate::search::Search,
+    ) -> RenderSnapshot {
+        self.proxy.dirty.store(false, Ordering::Release);
+        let term = self.term.lock();
+        let highlights = crate::search::Highlights {
+            matches: search.visible(&term),
+            focused: search.focused(&term),
+        };
+        RenderSnapshot::from_term_with(&term, palette, &highlights)
+    }
+
     /// Query replies run outside parser callbacks. No recursive Term lock and
     /// no UI lookup from the PTY thread. Call promptly on the async event path,
     /// rather than waiting for the next rendered frame.

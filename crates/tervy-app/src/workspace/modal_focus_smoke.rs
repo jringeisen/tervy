@@ -18,7 +18,7 @@ pub(super) fn measure(
     }
 }
 
-fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub(super) fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,

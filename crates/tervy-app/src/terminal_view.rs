@@ -4,13 +4,17 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use gpui_kit::component::{Theme, v_flex};
+use gpui_kit::base::Selectable as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tervy_core::agent;
 use tervy_core::config::Settings;
 use tervy_core::supervisor::{Command, LaunchId, SessionId, SessionStatus, SupervisorHandle};
 use tervy_term::keys::{self, Key, KeyEvent, KeyInput, MouseAction};
+use tervy_term::search::{COUNT_CAP, Search};
 use tervy_term::snapshot::{Palette, RenderSnapshot};
 use tervy_term::{
     Dimensions, Event, Scroll, TermMode, TerminalEvents, TerminalHandle, TerminalSignal,
@@ -27,6 +31,21 @@ pub fn key_bindings() -> [KeyBinding; 2] {
         KeyBinding::new("tab", SendTab, Some("Terminal")),
         KeyBinding::new("shift-tab", SendBacktab, Some("Terminal")),
     ]
+}
+
+/// Cmd-F find bar. The query lives in the input; `search` is rebuilt on edit.
+pub struct FindBar {
+    pub(crate) input: Entity<InputState>,
+    regex: bool,
+    pub search: Option<Search>,
+    error: Option<String>,
+    /// The query text the current `search` was built from.
+    query: String,
+    /// The query changed and the debounced rebuild has not run yet.
+    dirty: bool,
+    /// Debounce timer; replacing it cancels the previous one.
+    pending: Option<Task<()>>,
+    _subscription: Subscription,
 }
 
 pub struct RenderedTerminal {
@@ -50,6 +69,7 @@ pub struct TerminalView {
     pub preedit: String,
     pub font_family: SharedString,
     pub probe: Option<crate::terminal_perf::TerminalProbe>,
+    pub find: Option<FindBar>,
     preedit_selection: Range<usize>,
     warning: Option<String>,
     status: String,
@@ -105,6 +125,7 @@ impl TerminalView {
             snapshot: None,
             preedit: String::new(),
             probe: crate::terminal_perf::TerminalProbe::from_env(),
+            find: None,
             font_family: std::env::var("TERVY_FONT_FAMILY")
                 .unwrap_or_else(|_| settings.font_family.clone())
                 .into(),
@@ -486,6 +507,8 @@ impl TerminalView {
                         self.paste_text(&text);
                     }
                 }
+                "f" => self.open_find(window, cx),
+                "g" => self.find_step(stroke.modifiers.shift, cx),
                 "k" => {
                     if let Some(session) = &self.session {
                         {
@@ -552,6 +575,234 @@ impl TerminalView {
                 cx.stop_propagation();
             }
         }
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
+            let subscription = cx.subscribe(&input, |view, _, event, cx| match event {
+                InputEvent::Change => view.schedule_query(cx),
+                // Enter: older match (up); Shift-Enter: newer (down).
+                InputEvent::PressEnter { shift, .. } => {
+                    // A query still waiting on the debounce runs now; its
+                    // own jump lands on the nearest match.
+                    if !view.flush_query(cx) {
+                        view.find_step(*shift, cx);
+                    }
+                }
+                InputEvent::Blur | InputEvent::Focus => {}
+            });
+            self.find = Some(FindBar {
+                input,
+                regex: false,
+                search: None,
+                error: None,
+                query: String::new(),
+                dirty: false,
+                pending: None,
+                _subscription: subscription,
+            });
+        }
+        if let Some(find) = &self.find {
+            find.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        if let Some(session) = &self.session {
+            session.handle.invalidate();
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// A search scans all scrollback under the Term lock, so typing is
+    /// debounced instead of rescanning on every keystroke.
+    fn schedule_query(&mut self, cx: &mut Context<Self>) {
+        // The input also reports Change on Enter; only real edits count.
+        if self
+            .find
+            .as_ref()
+            .is_none_or(|find| find.input.read(cx).value().as_ref() == find.query)
+        {
+            return;
+        }
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.flush_query(cx);
+            });
+        });
+        if let Some(find) = self.find.as_mut() {
+            find.dirty = true;
+            find.pending = Some(task);
+        }
+    }
+
+    fn flush_query(&mut self, cx: &mut Context<Self>) -> bool {
+        let dirty = self
+            .find
+            .as_mut()
+            .is_some_and(|find| std::mem::take(&mut find.dirty));
+        if dirty {
+            self.update_query(cx);
+        }
+        dirty
+    }
+
+    fn update_query(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        find.dirty = false;
+        let query = find.input.read(cx).value().to_string();
+        find.query = query.clone();
+        find.error = None;
+        find.search = match Search::new(&query, find.regex) {
+            Ok(search) => Some(search),
+            Err(error) => {
+                if !query.is_empty() {
+                    find.error = Some(error);
+                }
+                None
+            }
+        };
+        // Jump to the nearest match at or above the bottom of the view.
+        self.find_step(false, cx);
+    }
+
+    /// `forward`: toward newer output (down).
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session
+            && let Some(search) = self.find.as_mut().and_then(|find| find.search.as_mut())
+        {
+            let mut term = session.handle.term.lock();
+            if search.step(&mut term, forward).is_none() {
+                search.recount(&term);
+            }
+            drop(term);
+            session.handle.invalidate();
+        }
+        cx.notify();
+    }
+
+    fn toggle_regex(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.as_mut() {
+            find.regex = !find.regex;
+        }
+        self.update_query(cx);
+    }
+
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let find = self.find.as_ref()?;
+        let theme = cx.theme();
+        let status = if let Some(error) = &find.error {
+            error.clone()
+        } else if let Some(search) = &find.search {
+            let total = if search.count >= COUNT_CAP {
+                format!("{COUNT_CAP}+")
+            } else {
+                search.count.to_string()
+            };
+            match (search.count, search.index) {
+                (0, _) => "No matches".into(),
+                (_, Some(index)) => format!("{} of {total}", index + 1),
+                (_, None) => total,
+            }
+        } else {
+            String::new()
+        };
+        Some(
+            h_flex()
+                .absolute()
+                .top(px(8.))
+                .right(px(16.))
+                .w(px(380.))
+                .gap_1()
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .shadow_md()
+                // The bar overlaps the terminal; clicks must not fall through
+                // to it (focus theft, selections, mouse reports).
+                .occlude()
+                .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    let stroke = &event.keystroke;
+                    if stroke.key == "escape" {
+                        view.close_find(window, cx);
+                    } else if stroke.modifiers.platform && stroke.key == "g" {
+                        if !view.flush_query(cx) {
+                            view.find_step(stroke.modifiers.shift, cx);
+                        }
+                    } else if stroke.modifiers.platform && stroke.key == "f" {
+                        view.open_find(window, cx);
+                    } else {
+                        return;
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&find.input)
+                            .small()
+                            .aria_label("Find in terminal"),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .min_w(px(64.))
+                        .text_color(if find.error.is_some() {
+                            theme.danger
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(status),
+                )
+                .child(
+                    Button::new("find-regex")
+                        .label(".*")
+                        .xsmall()
+                        .ghost()
+                        .selected(find.regex)
+                        .tooltip("Regular expression")
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_regex(cx))),
+                )
+                .child(
+                    Button::new("find-previous")
+                        .label("↑")
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Older match (Enter)")
+                        .on_click(cx.listener(|view, _, _, cx| view.find_step(false, cx))),
+                )
+                .child(
+                    Button::new("find-next")
+                        .label("↓")
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Newer match (Shift-Enter)")
+                        .on_click(cx.listener(|view, _, _, cx| view.find_step(true, cx))),
+                )
+                .child(
+                    Button::new("find-close")
+                        .label("×")
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Close (Esc)")
+                        .on_click(cx.listener(|view, _, window, cx| view.close_find(window, cx))),
+                ),
+        )
     }
 
     fn input_notice(&self, enter: bool) {
@@ -797,6 +1048,7 @@ impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
         let warning = self.warning.as_deref().unwrap_or("");
+        let find = self.render_find(cx);
         v_flex()
             .size_full()
             .bg(terminal_color(self.palette.background))
@@ -830,6 +1082,7 @@ impl Render for TerminalView {
                     .on_drop(cx.listener(Self::drop_paths))
                     .child(TerminalElement::new(cx.entity())),
             )
+            .children(find)
             .child(
                 div()
                     .px_3()
