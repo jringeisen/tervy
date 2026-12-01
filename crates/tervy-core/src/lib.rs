@@ -21,6 +21,7 @@ pub mod codex;
 
 pub mod meetings;
 pub mod notes;
+pub mod notify;
 pub mod perf;
 pub mod skills;
 

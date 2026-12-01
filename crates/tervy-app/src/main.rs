@@ -4,6 +4,7 @@ mod composition;
 mod logging;
 mod m2_perf;
 mod microphone;
+mod notifications;
 mod panic_reporter;
 mod perf;
 mod setup;

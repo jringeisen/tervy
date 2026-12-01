@@ -253,6 +253,9 @@ pub enum CoreEvent {
     /// Approximate physical footprint of the session process tree, in bytes.
     /// Launch identity prevents delayed samples from attaching to a restart.
     MemoryUsage(Vec<(SessionId, LaunchId, Option<u64>)>),
+    /// A status change worth a desktop notification; the app applies focus
+    /// and settings filters before posting.
+    Notify(crate::notify::Notice),
     Restored {
         saved: bool,
         layout: layout::Layout,
@@ -477,6 +480,8 @@ struct Entry {
     exited: bool,
 }
 struct Actor {
+    /// `changed` takes `&self`; notification state is its only mutation.
+    notifier: std::cell::RefCell<crate::notify::Notifier>,
     meeting_stop: Option<(String, mpsc::Sender<()>)>,
     mcp: Option<mcp::Server>,
     pending_note_deletes: BTreeMap<u64, (mcp::Request, Duration)>,
@@ -555,10 +560,29 @@ impl Actor {
             watcher: None,
             skill_watcher: None,
             skills_due: None,
+            notifier: Default::default(),
         }
     }
     fn emit(&self, event: CoreEvent) {
         let _ = self.events.try_send(event);
+    }
+    /// Feed a published status to the notifier. Call for every SessionInfo
+    /// the app receives, including SessionStarted, so recoveries are seen.
+    fn notice(&self, info: &SessionInfo) -> Option<crate::notify::Notice> {
+        let retrying = self
+            .entries
+            .get(&info.id)
+            .and_then(|entry| entry.process.as_ref())
+            .is_some_and(|process| process.retry_at.is_some());
+        let project = self
+            .config
+            .projects
+            .iter()
+            .find(|project| project.id == info.project)
+            .map_or(info.project.as_str(), |project| project.name.as_str());
+        self.notifier
+            .borrow_mut()
+            .observe(info, retrying, project, self.clock.now())
     }
     fn changed(&self, id: SessionId) {
         if let Some(entry) = self.entries.get(&id) {
@@ -567,7 +591,11 @@ impl Actor {
             if let Some(process) = &entry.process {
                 info.status = process.state.clone();
             }
+            let notice = self.notice(&info);
             self.emit(CoreEvent::SessionChanged(info));
+            if let Some(notice) = notice {
+                self.emit(CoreEvent::Notify(notice));
+            }
         }
     }
     fn load_config(&mut self) {
@@ -718,6 +746,7 @@ impl Actor {
                 .chain(self.pending_note_deletes.values().map(|(_, due)| *due))
                 .chain(self.pending_skill_deletes.values().map(|(_, due)| *due))
                 .chain(self.shutdown_deadline)
+                .chain(self.notifier.borrow().next_due())
                 .min();
             let message = match next {
                 Some(deadline) => match receiver.recv_timeout(deadline.saturating_sub(now)) {
@@ -884,13 +913,18 @@ impl Actor {
                         }
                         entry.info.agent = entry.agent.as_ref().map(|runtime| runtime.info.clone());
                         self.arm_codex_scan();
+                        let info = self.entries[&id].info.clone();
+                        let notice = self.notice(&info);
                         self.emit(CoreEvent::SessionStarted {
-                            info: self.entries[&id].info.clone(),
+                            info,
                             handle,
                             events,
                             warning,
                             spawn_started,
                         });
+                        if let Some(notice) = notice {
+                            self.emit(CoreEvent::Notify(notice));
+                        }
                     }
                     Err(error) => {
                         let entry = self.entries.get_mut(&id).expect("checked session");
@@ -907,6 +941,7 @@ impl Actor {
                         if entry.close {
                             self.removing.remove(&id);
                             self.entries.remove(&id);
+                            self.notifier.borrow_mut().forget(id);
                             self.emit(CoreEvent::SessionClosed(id));
                         } else {
                             self.changed(id);
@@ -2992,6 +3027,8 @@ impl Actor {
                 let previous = runtime.info.status.clone();
                 runtime.expire_inferred();
                 if previous != runtime.info.status {
+                    // An expired guess is not a finished turn.
+                    self.notifier.borrow_mut().quiet_next(*id);
                     changed.push(*id);
                 }
             } else {
@@ -3344,6 +3381,7 @@ impl Actor {
         if entry.close {
             self.removing.remove(&id);
             self.entries.remove(&id);
+            self.notifier.borrow_mut().forget(id);
             self.emit(CoreEvent::SessionClosed(id));
         } else if entry.restart {
             if let Some(runtime) = &mut entry.process {
@@ -3441,6 +3479,10 @@ impl Actor {
         }
     }
     fn timers(&mut self) {
+        let due = self.notifier.borrow_mut().take_due(self.clock.now());
+        for notice in due {
+            self.emit(CoreEvent::Notify(notice));
+        }
         self.decay_agents();
         let now = self.clock.now();
         let expired: Vec<_> = self

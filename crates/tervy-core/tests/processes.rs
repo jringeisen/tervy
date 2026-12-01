@@ -290,7 +290,9 @@ time.sleep(1000)
         true,
     );
     let runtime = Supervisor::start(path, None).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(12);
+    // A hang guard, not a speed assertion: ~7s of backoff alone, and the
+    // suite runs supervisors in parallel.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let id = configured(&runtime, deadline);
     runtime.handle.send(Command::Start(id));
     let mut grids = vec![];

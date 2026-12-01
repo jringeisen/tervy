@@ -116,6 +116,36 @@ generate notes. Agents you launch with Tervy's meeting tools can read Library
 meetings. Saved audio is uncompressed and can use roughly 700 MB per hour
 for two stereo tracks.
 
+## Notifications
+
+Tervy posts a macOS notification when something needs you in a session you are
+not looking at:
+
+- a process exits with an error (“restarting” when its restart policy retries),
+  keeps crashing until Tervy stops retrying, or stays up for 10 seconds after
+  restarting from a crash;
+- an agent is waiting for approval or otherwise needs your attention;
+- an agent finishes a turn, or its turn fails.
+
+macOS asks for permission the first time Tervy has something to show. Nothing
+is posted for the session on screen in the front window, for processes you stop
+yourself, or for sessions Tervy restores at launch. Repeated crash-and-restart
+notices for one process are limited to one a minute; each session keeps only its
+latest notification in Notification Center, and notifications from a previous
+launch are cleared when Tervy starts. Click a notification to bring Tervy
+forward on that session. Codex activity is inferred, so a Codex turn that goes
+quiet for 10 minutes without reporting completion does not count as finished. Turn kinds off in `config.toml`; changes apply live:
+
+```toml
+[settings.notifications]
+enabled = true            # all notifications
+process_failures = true   # crashed, gave up, recovered
+agent_attention = true    # waiting for approval / attention
+agent_finished = false    # finished or failed a turn
+```
+
+Builds run with `cargo run` are not app bundles and never post notifications.
+
 ## Appearance
 
 The whole workspace follows macOS light/dark appearance, including open terminal

@@ -24,6 +24,44 @@ pub struct Settings {
     /// system, dark, light, or warm-dark.
     pub theme: String,
     pub sidebar_width: Option<f32>,
+    pub notifications: NotificationSettings,
+}
+
+/// `[settings.notifications]`. Desktop notifications for sessions you are
+/// not looking at; all on by default.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationSettings {
+    pub enabled: bool,
+    /// Process crashed, gave up retrying, or recovered after a crash.
+    pub process_failures: bool,
+    /// Agent waiting for approval or otherwise needing attention.
+    pub agent_attention: bool,
+    /// Agent finished a turn or the turn failed.
+    pub agent_finished: bool,
+}
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            process_failures: true,
+            agent_attention: true,
+            agent_finished: true,
+        }
+    }
+}
+impl NotificationSettings {
+    pub fn allows(&self, kind: crate::notify::NoticeKind) -> bool {
+        use crate::notify::NoticeKind;
+        self.enabled
+            && match kind {
+                NoticeKind::ProcessFailed { .. }
+                | NoticeKind::ProcessGaveUp
+                | NoticeKind::ProcessRecovered => self.process_failures,
+                NoticeKind::AgentNeedsAttention => self.agent_attention,
+                NoticeKind::AgentFinished | NoticeKind::AgentTurnFailed => self.agent_finished,
+            }
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -34,6 +72,7 @@ impl Default for Settings {
             option_as_meta: false,
             theme: "system".into(),
             sidebar_width: None,
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -675,6 +714,34 @@ pub fn remove(path: &Path, project_id: &str, process_id: Option<&str>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_settings_default_on_and_parse_per_kind() {
+        use crate::notify::NoticeKind;
+        let home = std::env::temp_dir();
+        let config = parse("", &home).unwrap();
+        assert_eq!(
+            config.settings.notifications,
+            NotificationSettings::default()
+        );
+        assert!(
+            config
+                .settings
+                .notifications
+                .allows(NoticeKind::AgentFinished)
+        );
+        let config = parse("[settings.notifications]\nagent_finished = false\n", &home).unwrap();
+        let settings = &config.settings.notifications;
+        assert!(!settings.allows(NoticeKind::AgentFinished));
+        assert!(!settings.allows(NoticeKind::AgentTurnFailed));
+        assert!(settings.allows(NoticeKind::ProcessGaveUp));
+        let off = parse("[settings.notifications]\nenabled = false\n", &home).unwrap();
+        assert!(
+            !off.settings
+                .notifications
+                .allows(NoticeKind::AgentNeedsAttention)
+        );
+        assert!(parse("[settings.notifications]\nbogus = true\n", &home).is_err());
+    }
     #[test]
     fn migrates_previous_state_and_meeting_audio_paths() {
         let parent = std::env::temp_dir().join(format!("tervy-migration-{}", uuid::Uuid::new_v4()));

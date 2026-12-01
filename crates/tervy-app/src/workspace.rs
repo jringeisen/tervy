@@ -8,6 +8,7 @@ mod meetings_view;
 mod modal_focus_smoke;
 mod notes_smoke;
 mod notes_view;
+mod notify;
 mod process_form;
 mod setup_view;
 mod side_smoke;
@@ -399,6 +400,10 @@ impl Workspace {
                 }
                 if this.perf_layout == "modal-focus" {
                     this.smoke_modal_focus(window, cx);
+                    return;
+                }
+                if this.perf_layout == "notify" {
+                    this.smoke_notify(window, cx);
                     return;
                 }
                 if this.perf_layout == "find" {
@@ -993,6 +998,7 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            CoreEvent::Notify(notice) => self.notify(notice, window),
             CoreEvent::MemoryUsage(samples) => {
                 for (id, launch, bytes) in samples {
                     if self
@@ -1064,6 +1070,7 @@ impl Workspace {
                 }
                 self.restoring = false;
                 self.start_teams_monitor(window, cx);
+                self.start_notification_clicks(window, cx);
                 self.refresh_skills(cx);
                 self.refresh_notes(cx);
                 self.core.send(CoreCommand::ListMeetings);
