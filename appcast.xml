@@ -6,6 +6,44 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Tervy</title>
         <item>
+            <title>0.2.1</title>
+            <pubDate>Tue, 01 Dec 2026 07:37:36 -0600</pubDate>
+            <sparkle:version>0.2.1</sparkle:version>
+            <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Tervy 0.2.1
+
+Tervy 0.2.1 makes the sidebar easier to read at a glance.
+
+- **Process status in the sidebar.** A process now shows when it has
+  **failed**, is **starting** or **stopping**, or needs a **restart** to pick
+  up a changed configuration, without hovering. The tooltip still has the full
+  reason.
+- **Clearer agent status.** Agents show short status words, and the ones that
+  need you stand out: **approval** and **attention** in amber, **failed** in
+  red.
+- **Remove agents from a menu.** Removing an agent now lives in its **⋯** menu,
+  as it does for processes, instead of a trash button beside Stop.
+- **Longer names.** Hover controls no longer take space from agent names.
+- **Quieter section headings.** Processes, Terminals and Agents headings are
+  lighter, and their add and start/stop buttons stay faintly visible so you can
+  find them without hovering.
+- **Fix:** the hover controls on a process row no longer cut off the row's
+  highlight.
+
+## Install or update
+
+In Tervy, choose **Settings → Check for updates → Install update**. Tervy asks
+before stopping running sessions. For a new installation, open the Apple Silicon
+DMG from this release and drag Tervy to Applications.
+
+Tervy supports Apple Silicon Macs on macOS 15 or later. Experimental meeting
+recording and Teams reminders require macOS 26 or later.
+]]></description>
+            <enclosure url="https://github.com/jringeisen/tervy/releases/download/v0.2.1/Tervy-0.2.1-macos-arm64.dmg" length="15030065" type="application/octet-stream" sparkle:edSignature="+llnLJ7Rg2EH62TVPN/j5SlwNUsc+9xfL6uoNPVnrzFpaZ1dCg4u/6oqZWm43wXDy8ejFUrscnAPjyPdeJt6BQ=="/>
+        </item>
+        <item>
             <title>0.2.0</title>
             <pubDate>Mon, 30 Nov 2026 21:08:34 -0600</pubDate>
             <sparkle:version>0.2.0</sparkle:version>
@@ -219,6 +257,6 @@ See the [README](https://github.com/jringeisen/tervy#readme) for setup, backup, 
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: jvjl7cALRO42I/3zRp5uEgXGva55awo1UTpadsGZl4Zz+t1g1MiXQkc0jVpHdPTNU2vzbC++0vBiggsa5mv1BA==
-length: 12684
+edSignature: YHd6BK1L1Im09UK3bL6a473ml9aCJRhKzUBfqNt0/toKZol1RbARpGWfDCxac4oBbHQ7liMTdHNCuDQ+JIH8Ag==
+length: 14801
 -->
